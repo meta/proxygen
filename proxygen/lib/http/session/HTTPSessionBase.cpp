@@ -253,7 +253,11 @@ HTTPTransaction::Handler* HTTPSessionBase::getParseErrorHandler(
     // can do in that direction is abort.
     return nullptr;
   }
-  return controller_->getParseErrorHandler(txn, error, getLocalAddress());
+  auto controllerPtr = getController();
+  if (!controllerPtr) {
+    return nullptr;
+  }
+  return controllerPtr->getParseErrorHandler(txn, error, getLocalAddress());
 }
 
 void HTTPSessionBase::attachToSessionController() {

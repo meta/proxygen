@@ -3152,6 +3152,34 @@ TEST_P(HQDownstreamSessionTest, QPACKHeadersTooLarge) {
   flushRequestsAndLoop();
 }
 
+TEST_P(HQDownstreamSessionTest, ParseErrorWithoutController) {
+  hqSession_->setEgressSettings({{SettingsId::MAX_HEADER_LIST_SIZE, 60}});
+  auto req = getGetRequest();
+  req.getHeaders().add("X-FB-Debug", "rfccffgvtvnenjkbtitkfdufddnvbecu");
+  auto id = sendRequest(req);
+  hqSession_->setController(nullptr);
+  flushRequestsAndLoopN(2);
+  EXPECT_EQ(socketDriver_->streams_[id].writeBuf.chainLength(), 0);
+  EXPECT_EQ(socketDriver_->streams_[id].writeState,
+            MockQuicSocketDriver::StateEnum::ERROR);
+  EXPECT_EQ(*socketDriver_->streams_[id].error,
+            (uint32_t)HTTP3::ErrorCode::HTTP_INTERNAL_ERROR);
+
+  hqSession_->setController(&getMockController());
+  sendRequest();
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([hdlr = handler.get(), this] {
+    HTTPMessage resp;
+    resp.setStatusCode(200);
+    hdlr->txn_->sendHeaders(resp);
+    hdlr->txn_->sendEOM();
+    hqSession_->closeWhenIdle();
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+}
+
 TEST_P(HQDownstreamSessionBeforeTransportReadyTest, NotifyPendingShutdown) {
   hqSession_->notifyPendingShutdown();
   SetUpOnTransportReady();
