@@ -460,6 +460,11 @@ class HTTPCoroSession
   void closeWhenIdle() override;
   void dropConnection(const std::string& errorMsg = "") override;
 
+  // Resets one stream as a peer reset would, keeping the connection up (on
+  // HTTP/1.x, the connection closes once writes drain). Returns false if `id`
+  // is unknown or its response already ended or was reset.
+  bool resetStream(HTTPCodec::StreamID id, HTTPErrorCode error);
+
   // How long to wait in read() before initiating a graceful close.
   virtual void setConnectionReadTimeout(std::chrono::milliseconds timeout) {
     connReadTimeout_ = timeout;

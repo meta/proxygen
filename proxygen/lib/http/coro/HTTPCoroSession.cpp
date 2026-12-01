@@ -2462,6 +2462,23 @@ folly::coro::Task<void> HTTPCoroSession::transferRequestBody(
   checkForDetach(stream);
 }
 
+bool HTTPCoroSession::resetStream(HTTPCodec::StreamID id, HTTPErrorCode error) {
+  XCHECK(eventBase_->isInEventBaseThread());
+
+  auto* stream = findStream(id);
+  if (!stream || stream->isEgressComplete()) {
+    return false;
+  }
+  XLOG(DBG4) << "Application reset stream id=" << id << " sess=" << *this;
+  egressResetStream(id,
+                    stream,
+                    error,
+                    /*fromSource=*/false,
+                    /*bidirectionalReset=*/true,
+                    "reset by the application");
+  return true;
+}
+
 void HTTPCoroSession::egressResetStream(HTTPCodec::StreamID id,
                                         StreamState* stream,
                                         HTTPErrorCode error,

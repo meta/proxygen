@@ -2260,6 +2260,132 @@ TEST_P(H2DownstreamSessionTest, ResetStreamNoError) {
   evb_.loop();
 }
 
+TEST_P(H2QDownstreamSessionTest, ApplicationResetStream) {
+  auto id = sendRequest("/");
+  bool cancelled = false;
+
+  auto handler =
+      addSimpleStrictHandler([&](folly::EventBase *evb,
+                                 HTTPSessionContextPtr /*ctx*/,
+                                 HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        evb->runInLoop([this, id] {
+          EXPECT_TRUE(session_->resetStream(id, HTTPErrorCode::CANCEL));
+          EXPECT_FALSE(session_->resetStream(id, HTTPErrorCode::CANCEL))
+              << "a stream already reset is refused";
+          generateGoaway(0, ErrorCode::NO_ERROR);
+          transport_->addReadEvent(nullptr, false);
+        });
+        co_await folly::coro::sleepReturnEarlyOnCancel(
+            std::chrono::seconds(60));
+        cancelled = (co_await folly::coro::co_current_cancellation_token)
+                        .isCancellationRequested();
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+
+  evb_.loop();
+  if (isHQ()) {
+    EXPECT_EQ(muxTransport_->socketDriver_.streams_[id].error,
+              HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED);
+  } else {
+    expectStreamAbort(id, ErrorCode::CANCEL);
+  }
+  parseOutput();
+  EXPECT_TRUE(cancelled) << "the handler was not cancelled by the reset";
+}
+
+TEST_P(H2QDownstreamSessionTest, ApplicationResetStreamKeepsConnection) {
+  auto id1 = sendRequest("/");
+  HTTPCodec::StreamID id2 = 0;
+  bool cancelled = false;
+
+  auto handler2 =
+      addSimpleStrictHandler([&](folly::EventBase * /*evb*/,
+                                 HTTPSessionContextPtr /*ctx*/,
+                                 HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        EXPECT_EQ(*requestSource.getStreamID(), id2);
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+  auto handler1 =
+      addSimpleStrictHandler([&](folly::EventBase *evb,
+                                 HTTPSessionContextPtr /*ctx*/,
+                                 HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        EXPECT_EQ(*requestSource.getStreamID(), id1);
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        evb->runInLoop([&] {
+          EXPECT_TRUE(session_->resetStream(id1, HTTPErrorCode::CANCEL));
+          id2 = sendRequest("/", nullptr, /*eom=*/true, /*eof=*/true);
+        });
+        co_await folly::coro::sleepReturnEarlyOnCancel(
+            std::chrono::seconds(60));
+        cancelled = (co_await folly::coro::co_current_cancellation_token)
+                        .isCancellationRequested();
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+
+  evb_.loop();
+  EXPECT_TRUE(cancelled) << "the handler was not cancelled by the reset";
+  if (isHQ()) {
+    EXPECT_EQ(muxTransport_->socketDriver_.streams_[id1].error,
+              HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED);
+  } else {
+    expectStreamAbort(id1, ErrorCode::CANCEL);
+  }
+  expectResponse(id2, 200);
+  parseOutput();
+}
+
+TEST_P(H1DownstreamSessionTest, ApplicationResetClosesTheConnection) {
+  auto id = sendRequest("/");
+  bool cancelled = false;
+
+  auto handler =
+      addSimpleStrictHandler([&](folly::EventBase *evb,
+                                 HTTPSessionContextPtr /*ctx*/,
+                                 HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        evb->runInLoop([this, id] {
+          EXPECT_TRUE(session_->resetStream(id, HTTPErrorCode::CANCEL));
+        });
+        co_await folly::coro::sleepReturnEarlyOnCancel(
+            std::chrono::seconds(60));
+        cancelled = (co_await folly::coro::co_current_cancellation_token)
+                        .isCancellationRequested();
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+
+  evb_.loop();
+  EXPECT_TRUE(cancelled) << "the handler was not cancelled by the reset";
+  EXPECT_TRUE(transportState_.writesClosed);
+  // The session closed the connection under the read loop.
+  expectedError_ = TransportErrorCode::NETWORK_ERROR;
+}
+
+TEST_P(HTTPDownstreamSessionTest, ApplicationResetOfAnUnknownStream) {
+  auto id = sendRequest("/");
+
+  auto handler =
+      addSimpleStrictHandler([&](folly::EventBase * /*evb*/,
+                                 HTTPSessionContextPtr /*ctx*/,
+                                 HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        EXPECT_FALSE(session_->resetStream(id + 1000, HTTPErrorCode::CANCEL));
+        generateGoaway(0, ErrorCode::NO_ERROR);
+        transport_->addReadEvent(nullptr, IS_H1());
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+
+  evb_.loop();
+  expectResponse(id, 200);
+  parseOutput();
+}
+
 // H2 only, H1 needs to test with transport write error
 TEST_P(H2QDownstreamSessionTest, StopReadingDefault500Source) {
   // Stop reading as soon as headers are received without returning source. This
