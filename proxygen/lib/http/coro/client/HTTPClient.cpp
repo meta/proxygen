@@ -74,12 +74,11 @@ void getConnParamsImpl(HTTPCoroConnector::ConnectionParams* connParams,
 
       // This can throw
       if (auto verifier = HTTPClient::getDefaultCertVerifier()) {
-        fizzContextAndVerifier.fizzContext =
-            HTTPCoroConnector::makeFizzClientContext(tlsParams);
-        fizzContextAndVerifier.fizzCertVerifier = verifier;
+        fizzContextAndVerifier = proxygen::coro::createWithContextAndVerifier(
+            tlsParams, std::move(verifier));
       } else {
         fizzContextAndVerifier =
-            HTTPCoroConnector::makeFizzClientContextAndVerifier(tlsParams);
+            proxygen::coro::createWithContextAndVerifier(tlsParams);
       }
 
       baseParams->fizzContextAndVerifier = std::move(fizzContextAndVerifier);

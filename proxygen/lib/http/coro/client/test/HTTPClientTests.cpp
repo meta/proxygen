@@ -2077,8 +2077,7 @@ TEST_P(HTTPClientConnectionCacheTests, GetPoolWithConnParams) {
    */
   HTTPCoroConnector::ConnectionParams other{};
   other.fizzContextAndVerifier =
-      HTTPCoroConnector::makeFizzClientContextAndVerifier(
-          HTTPCoroConnector::defaultTLSParams());
+      HTTPCoroConnector::FizzContextAndVerifier::create();
   connCache_.setConnParams(other);
 
   auto& pool1 = connCache_.getPool(
@@ -2094,8 +2093,7 @@ TEST_P(HTTPClientConnectionCacheTests, GetPoolWithConnParams) {
   // different pool
   HTTPCoroConnector::ConnectionParams connParams{};
   connParams.fizzContextAndVerifier =
-      HTTPCoroConnector::makeFizzClientContextAndVerifier(
-          HTTPCoroConnector::defaultTLSParams());
+      HTTPCoroConnector::FizzContextAndVerifier::create();
   auto& pool3 =
       connCache_.getPool("foo.com", "1.2.3.4", 443, true, &connParams);
   EXPECT_NE(&pool1, &pool3);
@@ -2103,8 +2101,7 @@ TEST_P(HTTPClientConnectionCacheTests, GetPoolWithConnParams) {
   // since we're hashing the addresses of the members of fizzContextAndVerifier,
   // creating a new one should yet again retrieve a different pool
   connParams.fizzContextAndVerifier =
-      HTTPCoroConnector::makeFizzClientContextAndVerifier(
-          HTTPCoroConnector::defaultTLSParams());
+      HTTPCoroConnector::FizzContextAndVerifier::create();
   auto& pool4 =
       connCache_.getPool("foo.com", "1.2.3.4", 443, true, &connParams);
   EXPECT_NE(&pool3, &pool4);
