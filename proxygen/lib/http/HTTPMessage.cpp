@@ -30,8 +30,8 @@ std::string httpPriorityToString(const HTTPPriority& pri) {
       pri.incremental ? ",i" : "",
       pri.orderId > 0 ? folly::to<std::string>(",o=", pri.orderId) : "",
       pri.paused ? ",p" : "",
-      pri.requiredBps > 0 ? folly::to<std::string>(",r=", pri.requiredBps)
-                          : "");
+      pri.requiredBps ? folly::to<std::string>(",r=", *pri.requiredBps) : "",
+      pri.burstBytes ? folly::to<std::string>(",b=", *pri.burstBytes) : "");
 }
 
 const pair<uint8_t, uint8_t> HTTPMessage::kHTTPVersion09(0, 9);

@@ -15,6 +15,7 @@
 #include <folly/io/IOBufQueue.h>
 #include <glog/logging.h>
 #include <map>
+#include <optional>
 #include <proxygen/lib/http/HTTPHeaderSize.h>
 #include <proxygen/lib/http/HTTPHeaders.h>
 #include <proxygen/lib/http/HTTPMethod.h>
@@ -36,7 +37,6 @@ constexpr uint8_t kDefaultHttpPriorityUrgency = 3;
 constexpr bool kDefaultHttpPriorityIncremental = true;
 constexpr uint64_t kDefaultOrderId = 0;
 constexpr bool kDefaultPaused = false;
-constexpr uint64_t kDefaultRequiredBps = 0;
 constexpr int8_t kMinPriority = 0;
 constexpr int8_t kMaxPriority = 7;
 struct HTTPPriority {
@@ -44,37 +44,43 @@ struct HTTPPriority {
   bool incremental : 1;
   uint32_t orderId;
   bool paused : 1;
-  uint64_t requiredBps;
+  // The rate in bits per second the client asks for (Priority parameter
+  // "r"), and the bytes it asks to receive ahead of that rate (parameter
+  // "b"). Each is unset when the header doesn't carry a valid value, so a
+  // peer that sends 0 can be told apart from one that sends nothing.
+  std::optional<uint64_t> requiredBps;
+  std::optional<uint64_t> burstBytes;
 
   HTTPPriority()
       : urgency(kDefaultHttpPriorityUrgency),
         incremental(kDefaultHttpPriorityIncremental),
         orderId(kDefaultOrderId),
-        paused(kDefaultPaused),
-        requiredBps(kDefaultRequiredBps) {
+        paused(kDefaultPaused) {
   }
 
   HTTPPriority(uint8_t urgencyIn,
                bool incrementalIn,
                uint32_t orderIdIn = kDefaultOrderId,
                bool pausedIn = kDefaultPaused,
-               uint64_t rateIn = kDefaultRequiredBps)
+               std::optional<uint64_t> rateIn = std::nullopt,
+               std::optional<uint64_t> burstIn = std::nullopt)
       : urgency(std::min(urgencyIn, static_cast<uint8_t>(kMaxPriority))),
         incremental(incrementalIn),
         orderId(orderIdIn),
         paused(pausedIn),
-        requiredBps(rateIn) {
+        requiredBps(rateIn),
+        burstBytes(burstIn) {
   }
 };
 
 inline bool operator==(const HTTPPriority& a, const HTTPPriority& b) {
   return a.urgency == b.urgency && a.incremental == b.incremental &&
          a.orderId == b.orderId && a.paused == b.paused &&
-         a.requiredBps == b.requiredBps;
+         a.requiredBps == b.requiredBps && a.burstBytes == b.burstBytes;
 }
 
 // Convert Priority to a string representation in the form of
-// "u=urgency[,i][,r=rate]"
+// "u=urgency[,i][,o=order][,p][,r=rate][,b=burst]"
 std::string httpPriorityToString(const HTTPPriority& priority);
 
 class HTTPMessage;

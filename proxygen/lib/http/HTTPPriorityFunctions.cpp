@@ -32,6 +32,31 @@ T getWithDefault(StructuredHeaders::Dictionary& dict,
     return value;
   }
 }
+
+// A parameter that must be a non-negative integer. It is unset when absent
+// and, with `invalid` set, when malformed or negative, which leaves the rest
+// of the header usable (RFC 9218, section 4).
+std::optional<uint64_t> getNonNegativeInteger(
+    StructuredHeaders::Dictionary& dict,
+    const std::string& key,
+    bool& invalid) {
+  auto it = dict.find(key);
+  if (it == dict.end()) {
+    return std::nullopt;
+  }
+  int64_t value = 0;
+  try {
+    value = it->second.get<int64_t>();
+  } catch (const std::bad_variant_access&) {
+    invalid = true;
+    return std::nullopt;
+  }
+  if (value < 0) {
+    invalid = true;
+    return std::nullopt;
+  }
+  return static_cast<uint64_t>(value);
+}
 } // namespace
 
 folly::Optional<HTTPPriority> httpPriorityFromHTTPMessage(
@@ -63,7 +88,6 @@ folly::Optional<HTTPPriority> httpPriorityFromString(
   bool uMissing = false;
   bool iMissing = false;
   bool oMissing = false;
-  bool rMissing = false;
   bool pMissing = false;
   bool malformed = false;
 
@@ -72,12 +96,20 @@ folly::Optional<HTTPPriority> httpPriorityFromString(
   bool incremental = getWithDefault(dict, "i", false, iMissing, malformed);
   auto orderId = getWithDefault<int64_t>(dict, "o", 0, oMissing, malformed);
   auto paused = getWithDefault(dict, "p", false, pMissing, malformed);
-  auto requiredBps = getWithDefault<int64_t>(
-      dict, "r", (int64_t)kDefaultRequiredBps, rMissing, malformed);
+  bool rInvalid = false;
+  auto requiredBps = getNonNegativeInteger(dict, "r", rInvalid);
+  bool bInvalid = false;
+  auto burstBytes = getNonNegativeInteger(dict, "b", bInvalid);
+  // An unusable r or b is still reported, though it no longer drops the
+  // header.
+  if (rInvalid || bInvalid) {
+    logBadHeader = true;
+  }
 
   if ((urgency > kMaxPriority || urgency < kMinPriority) || (orderId < 0) ||
-      (requiredBps < 0) ||
-      (uMissing && iMissing && oMissing && pMissing && rMissing) || malformed) {
+      (uMissing && iMissing && oMissing && pMissing && !requiredBps &&
+       !burstBytes) ||
+      malformed) {
     logBadHeader = true;
     return folly::none;
   }
@@ -86,7 +118,8 @@ folly::Optional<HTTPPriority> httpPriorityFromString(
                       incremental,
                       static_cast<uint32_t>(orderId),
                       paused,
-                      static_cast<uint64_t>(requiredBps));
+                      requiredBps,
+                      burstBytes);
 }
 
 } // namespace proxygen

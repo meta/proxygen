@@ -4167,6 +4167,29 @@ TEST_P(HQDownstreamSessionTestPriorityRate, EgressRateLimitFromPriorityHeader) {
   hqSession_->closeWhenIdle();
 }
 
+TEST_P(HQDownstreamSessionTestPriorityRate, BurstFromPriorityHeader) {
+  auto req = getGetRequest();
+  req.getHeaders().add(HTTP_HEADER_PRIORITY, "u=2, i, r=311860, b=9376");
+
+  sendRequest(req);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&]() {
+    EXPECT_CALL(*socketDriver_->getSocket(),
+                getStreamPriority(handler->txn_->getID()))
+        .WillRepeatedly(Return(quic::HTTPPriorityQueue::Priority(2, true)));
+
+    auto priority = handler->txn_->getHTTPPriority();
+    ASSERT_TRUE(priority.hasValue());
+    EXPECT_EQ(priority->requiredBps, 311860);
+    EXPECT_EQ(priority->burstBytes, 9376);
+    handler->sendReplyWithBody(200, 100);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
 INSTANTIATE_TEST_SUITE_P(HQDownstreamSessionTest,
                          HQDownstreamSessionTestPriorityRate,
                          Values([] {

@@ -2711,6 +2711,7 @@ void HQSession::HQStreamTransportBase::onHeadersComplete(
     }
     if (httpPriority) {
       requiredBps_ = httpPriority->requiredBps;
+      burstBytes_ = httpPriority->burstBytes;
     }
   }
 

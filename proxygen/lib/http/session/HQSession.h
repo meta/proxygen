@@ -1431,7 +1431,8 @@ class HQSession
                               priority->incremental,
                               priority->order,
                               false,
-                              requiredBps_);
+                              requiredBps_,
+                              burstBytes_);
         }
       }
       return folly::none;
@@ -1659,7 +1660,8 @@ class HQSession
     enum class EOMType { CODEC, TRANSPORT };
     ConditionalGate<EOMType, 2> eomGate_;
 
-    uint64_t requiredBps_{kDefaultRequiredBps};
+    std::optional<uint64_t> requiredBps_;
+    std::optional<uint64_t> burstBytes_;
 
     folly::Optional<HTTPCodec::StreamID> codecStreamId_;
 
