@@ -42,8 +42,12 @@ inline void initQuicProtocolInfo(QuicProtocolInfo& quicInfo,
       sock.getClientChosenDestConnectionId();
   quicInfo.clientConnectionId = sock.getClientConnectionId();
   quicInfo.serverConnectionId = sock.getServerConnectionId();
-  quicInfo.quicVersion = sock.getState() ? sock.getState()->version
-                                         : quic::Optional<quic::QuicVersion>();
+  if (const auto* state = sock.getState()) {
+    quicInfo.quicVersion = state->version;
+  } else {
+    // A socket without mvfst's state still knows the version it negotiated.
+    quicInfo.quicVersion = sock.getPeerSignals().version;
+  }
 }
 
 inline void updateQuicProtocolInfo(QuicProtocolInfo& quicInfo,
