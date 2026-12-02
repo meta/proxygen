@@ -11,7 +11,6 @@
 #include <folly/io/async/DelayedDestruction.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/EventUtil.h>
-#include <folly/io/async/test/Util.h>
 #include <folly/io/async/testing/MockTimeoutManager.h>
 #include <folly/portability/GTest.h>
 #include <map>
@@ -369,28 +368,20 @@ TEST_F(TimeoutTest, AtMostEveryN) {
 
   loop();
 
-  // We scheduled timeouts 1ms apart, when the AsyncTimeoutSet is only allowed
-  // to wake up at most once every 3ms.  It will therefore wake up every 3ms
-  // and fire groups of approximately 3 timeouts at a time.
-  //
-  // This is "approximately 3" since it may get slightly behind and fire 4 in
-  // one interval, etc.  CHECK_TIMEOUT normally allows a few milliseconds of
-  // tolerance.  We have to add the same into our checking algorithm here.
+  // Timeouts scheduled 1ms apart can fire together on the same mock-clock
+  // tick because the timeout set batches wakeups.
   for (uint32_t idx = 0; idx < numTimeouts; ++idx) {
     ASSERT_EQ(timeouts[idx].timestamps.size(), 2);
 
     auto scheduledTime = timeouts[idx].timestamps[0] + interval;
     auto firedTime = timeouts[idx].timestamps[1];
-    // Assert that the timeout fired at roughly the right time.
-    // CHECK_TIMEOUT() normally has a tolerance of 5ms.  Allow an additional
-    // atMostEveryN.
+    // A timeout must not fire early or wait a full batching interval.
     milliseconds tolerance = atMostEveryN;
     ASSERT_GE(firedTime, scheduledTime);
     ASSERT_LT(firedTime, scheduledTime + tolerance);
 
-    // Assert that the difference between the previous timeout and now was
-    // either very small (fired in the same event loop), or larger than
-    // atMostEveryN.
+    // Callbacks can share a wakeup; distinct wakeups must be at least
+    // atMostEveryN apart.
     if (idx == 0) {
       // no previous value
       continue;
