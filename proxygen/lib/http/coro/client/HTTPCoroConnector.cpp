@@ -955,13 +955,4 @@ HTTPCoroConnector::FizzContextAndVerifier createWithContextAndVerifier(
       createWithContextAndVerifier(std::move(context), std::move(verifier));
 }
 
-// To be deprecated after refactoring.
-HTTPCoroConnector::FizzContextAndVerifier
-HTTPCoroConnector::makeFizzClientContextAndVerifier(const TLSParams& params) {
-  FizzContextAndVerifier fizzCtx;
-  fizzCtx.fizzContext = makeFizzClientContext(params);
-  fizzCtx.fizzCertVerifier = makeFizzCertVerifier(params);
-  return fizzCtx;
-}
-
 } // namespace proxygen::coro

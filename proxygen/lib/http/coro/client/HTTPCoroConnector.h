@@ -148,9 +148,6 @@ class HTTPCoroConnector {
   }
 
   // Helpers to make a Fizz or SSL context
-  // Builds cert verifier using makeFizzCertVerifier function below.
-  static FizzContextAndVerifier makeFizzClientContextAndVerifier(
-      const TLSParams& params);
   static std::shared_ptr<const fizz::client::FizzClientContext>
   makeFizzClientContext(const TLSParams& params);
   /**
