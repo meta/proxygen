@@ -4537,6 +4537,60 @@ TEST_P(HQDownstreamSessionTestWebTransport, WTRequestNegotiatesH3Token) {
   flushRequestsAndLoop();
 }
 
+TEST_P(HQDownstreamSessionTestWebTransport,
+       GracefulShutdown_PreservesEstablishedSessionAndDatagrams) {
+  HTTPMessage req;
+  req.setHTTPVersion(1, 1);
+  req.setUpgradeProtocol("webtransport");
+  req.setMethod(HTTPMethod::CONNECT);
+  req.setURL("/webtransport");
+  req.getHeaders().set(HTTP_HEADER_HOST, "www.facebook.com");
+  auto sessionId = sendRequest(req, false);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  flushRequestsAndLoopN(3);
+
+  HTTPMessage resp;
+  resp.setStatusCode(200);
+  handler->txn_->sendHeaders(resp);
+  auto* wt = handler->txn_->getWebTransport();
+  ASSERT_NE(wt, nullptr);
+  flushRequestsAndLoopN(1);
+
+  auto manager = wangle::ConnectionManager::makeUnique(
+      &eventBase_, std::chrono::milliseconds(0), nullptr);
+  manager->addConnection(hqSession_, false, false);
+  EXPECT_CALL(*socketDriver_->getSocket(), resetStream(sessionId, testing::_))
+      .Times(0);
+  manager->initiateGracefulShutdown(std::chrono::milliseconds(0));
+  flushRequestsAndLoopN(3);
+
+  EXPECT_THAT(httpCallbacks_.goawayStreamIds,
+              ElementsAre(kMaxClientBidiStreamId, sessionId + 4));
+  ASSERT_EQ(manager->getNumConnections(), 1);
+  EXPECT_FALSE(socketDriver_->streams_[sessionId].writeEOF);
+
+  auto rejectedId = sessionId + 4;
+  sendRequest(req, false, rejectedId);
+  flushRequestsAndLoopN(1);
+  auto& rejected = socketDriver_->streams_[rejectedId];
+  EXPECT_EQ(rejected.writeState, MockQuicSocketDriver::StateEnum::ERROR);
+  EXPECT_EQ(rejected.error, HTTP3::ErrorCode::HTTP_REQUEST_REJECTED);
+
+  EXPECT_CALL(*socketDriver_->getSocket(), getDatagramSizeLimit())
+      .WillRepeatedly(Return(1232));
+  EXPECT_CALL(*socketDriver_->getSocket(), writeDatagram(testing::_))
+      .WillOnce(Return(quic::Expected<void, LocalErrorCode>{}));
+  EXPECT_TRUE(wt->sendDatagram(folly::IOBuf::copyBuffer("media after drain"))
+                  .hasValue());
+  EXPECT_EQ(manager->getNumConnections(), 1);
+
+  handler->expectDetachTransaction();
+  EXPECT_TRUE(wt->closeSession(folly::none).hasValue());
+  flushRequestsAndLoop();
+  EXPECT_EQ(manager->getNumConnections(), 0);
+}
+
 TEST_P(HQDownstreamSessionTestWebTransport, StopSendingBeforeWTStreamPreface) {
   const quic::StreamId sessionId = 0;
   const quic::StreamId wtStreamId = 4;
