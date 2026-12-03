@@ -663,6 +663,7 @@ folly::coro::Task<CoroSessionHandle> connectImpl(
 
   HTTPCodecFactory::CodecConfig codecConfig;
   codecConfig.h1.forceHTTP1xCodecTo1_1 = true;
+  codecConfig.h1.useLlhttp = sessionParams.useLlhttp;
   codecConfig.h2.headerIndexingStrategy = sessionParams.headerIndexingStrategy;
   // Tries H1 for unknown/uninit proto
   DefaultHTTPCodecFactory codecFactory(codecConfig);

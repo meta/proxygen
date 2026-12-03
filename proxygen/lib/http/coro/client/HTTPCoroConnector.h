@@ -231,6 +231,7 @@ class HTTPCoroConnector {
     HTTPSessionStats* sessionStats{nullptr};
     HeaderCodec::Stats* headerCodecStats{nullptr};
     const HeaderIndexingStrategy* headerIndexingStrategy{nullptr};
+    bool useLlhttp{false};
   };
 
   static const SessionParams& defaultSessionParams() {
