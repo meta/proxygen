@@ -68,6 +68,8 @@ class HTTPClientConnectionCache : public HTTPSessionFactory {
     return usingProxy() && !useConnectForProxy_;
   }
 
+  static HTTPCoroSessionPool::PoolParams defaultDestinationPoolParams();
+
   void setPoolParams(HTTPCoroSessionPool::PoolParams poolParams) {
     poolParams_ = poolParams;
   }

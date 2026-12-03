@@ -47,6 +47,15 @@ std::string makePoolKey(folly::StringPiece address,
 
 namespace proxygen::coro {
 
+HTTPCoroSessionPool::PoolParams
+HTTPClientConnectionCache::defaultDestinationPoolParams() {
+  return {.maxConnections = kMaxConnections,
+          .maxConnectionAttempts = kConnectAttempts,
+          .enableSslSessionCaching = kEnableSslSessionCaching,
+          .connectTimeout = kConnectTimeout,
+          .maxAge = kMaxAge};
+}
+
 HTTPClientConnectionCache::~HTTPClientConnectionCache() {
   eventBase_.runImmediatelyOrRunInEventBaseThreadAndWait([this]() { drain(); });
 }
@@ -193,13 +202,7 @@ proxygen::coro::HTTPCoroSessionPool &HTTPClientConnectionCache::getPool(
         connParams.fizzContextAndVerifier.fizzContext = std::move(newFizzCtx);
       }
     }
-    auto poolParams =
-        poolParams_.value_or(proxygen::coro::HTTPCoroSessionPool::PoolParams{
-            kMaxConnections,
-            kConnectAttempts,
-            kEnableSslSessionCaching,
-            kConnectTimeout,
-            kMaxAge});
+    auto poolParams = poolParams_.value_or(defaultDestinationPoolParams());
     auto sessParams = sessionParams_.value_or(HTTPClient::getSessionParams());
     std::unique_ptr<HTTPCoroSessionPool> pool;
     if (proxyPool_) {
