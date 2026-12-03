@@ -9,12 +9,15 @@
 #pragma once
 
 #include <deque>
+#include <folly/CancellationToken.h>
+#include <optional>
 #include <proxygen/lib/http/coro/util/CoroWtSession.h>
 #include <proxygen/lib/http/webtransport/WtStreamManager.h>
 #include <proxygen/lib/http/webtransport/WtUtils.h>
 #include <proxygen/lib/transport/qmux/QmuxFramer.h>
 #include <proxygen/lib/transport/qmux/QmuxTransport.h>
 #include <quic/common/events/QuicExecutor.h>
+#include <vector>
 
 namespace folly {
 class AsyncTransport;
@@ -85,6 +88,25 @@ class QmuxSession
 
  private:
   friend class QmuxCallback;
+  using DeliveryResult = QmuxTransport::DeliveryResult;
+  struct DeliveryEvent {
+    DeliveryEvent(WebTransport::ByteEventCallback* cb,
+                  uint64_t streamId,
+                  uint64_t lastByte)
+        : callback(cb), streamId(streamId), offset(lastByte) {
+    }
+
+    WebTransport::ByteEventCallback* callback;
+    uint64_t streamId;
+    uint64_t offset;
+    bool written{false};
+    std::optional<DeliveryResult> result;
+    std::unique_ptr<folly::CancellationCallback> cancellation;
+  };
+  using DeliveryPtr = std::shared_ptr<DeliveryEvent>;
+
+  void completeDelivery(DeliveryPtr delivery, DeliveryResult result);
+  void cancelDeliveries();
   folly::coro::Task<void> readLoop(Ptr self);
   folly::coro::Task<void> writeLoop(Ptr self);
   void readLoopFinished() noexcept;
@@ -114,6 +136,7 @@ class QmuxSession
   folly::SocketAddress peerAddr_;
   folly::CancellationSource cs_;
   std::unique_ptr<QmuxTransport> transport_;
+  std::vector<DeliveryPtr> pendingDeliveries_;
   QxTransportParams selfParams_;
   uint64_t effectiveMaxIdleTimeoutMs_;
   std::unique_ptr<folly::IOBuf> initialIngress_;

@@ -8,6 +8,7 @@
 
 #include <proxygen/lib/transport/qmux/QmuxSession.h>
 
+#include <algorithm>
 #include <folly/logging/xlog.h>
 #include <proxygen/lib/transport/qmux/QmuxCodec.h>
 
@@ -158,6 +159,7 @@ QmuxSession::QmuxSession(std::shared_ptr<quic::QuicExecutor> executor,
 
 QmuxSession::~QmuxSession() {
   cs_.requestCancellation();
+  cancelDeliveries();
 }
 
 proxygen::detail::WtExpected<folly::Unit>::Type QmuxSession::closeSession(
@@ -165,7 +167,30 @@ proxygen::detail::WtExpected<folly::Unit>::Type QmuxSession::closeSession(
   cs_.requestCancellation();
   sm.shutdown(WtStreamManager::CloseSession{.err = error.value_or(0),
                                             .msg = "closeSession"});
+  cancelDeliveries();
   return folly::unit;
+}
+
+void QmuxSession::completeDelivery(DeliveryPtr delivery,
+                                   DeliveryResult result) {
+  auto* callback = std::exchange(delivery->callback, nullptr);
+  if (!callback) {
+    return;
+  }
+  std::erase(pendingDeliveries_, delivery);
+  delivery->cancellation.reset();
+  if (result == DeliveryResult::Acknowledged) {
+    callback->onByteEvent(delivery->streamId, delivery->offset);
+  } else {
+    callback->onByteEventCanceled(delivery->streamId, delivery->offset);
+  }
+}
+
+void QmuxSession::cancelDeliveries() {
+  auto deliveries = std::exchange(pendingDeliveries_, {});
+  for (const auto& delivery : deliveries) {
+    completeDelivery(delivery, DeliveryResult::Cancelled);
+  }
 }
 
 folly::AsyncTransport* QmuxSession::getUnderlyingTransport() const noexcept {
@@ -261,6 +286,7 @@ folly::coro::Task<void> QmuxSession::readLoop(Ptr self) {
   XLOG(DBG4) << "QmuxSession::readLoop exiting";
   sm.shutdown(WtStreamManager::CloseSession{.err = 0x00,
                                             .msg = "stream ingress closed"});
+  cancelDeliveries();
   readLoopFinished();
 }
 
@@ -286,6 +312,7 @@ folly::coro::Task<void> QmuxSession::writeLoop(Ptr self) {
   XLOG(DBG4) << "QmuxSession::writeLoop started dir=" << peerAddr_.describe();
   auto& waitForEventBaton = wtSmEgressCb.waitForEvent;
   bool sessionClosed{false};
+  const std::weak_ptr<QmuxSession> weakSelf = self;
 
   // sessionClosed flips to true once the visitor has serialized a
   // QxConnectionClose for sm's CloseSession event.
@@ -299,6 +326,7 @@ folly::coro::Task<void> QmuxSession::writeLoop(Ptr self) {
     const auto recordPayloadLimit = self->peerMaxRecordSize_;
     folly::IOBufQueue recordBuf{folly::IOBufQueue::cacheChainLength()};
     folly::IOBufQueue egressBuf{folly::IOBufQueue::cacheChainLength()};
+    std::vector<DeliveryPtr> deliveries;
 
     XLOG(DBG6) << "received WtStreamManager event";
     // Always write control frames first
@@ -358,22 +386,36 @@ folly::coro::Task<void> QmuxSession::writeLoop(Ptr self) {
         continue;
       }
 
-      auto id = wh->getID();
+      auto streamId = wh->getID();
       const auto recordBytes = recordBuf.chainLength();
       const auto atMost =
           std::min(recordPayloadLimit - recordBytes - kStreamFrameOverhead,
                    maxStreamData);
+      auto cancelToken = wh->getCancelToken();
       auto dequeue = sm.dequeue(*wh, /*atMost=*/atMost);
       auto* deliveryCallback = dequeue.deliveryCallback;
       auto deliveredOffset = dequeue.lastByteStreamOffset;
       writeWTStream(recordBuf,
-                    WTStreamCapsule{.streamId = id,
+                    WTStreamCapsule{.streamId = streamId,
                                     .streamData = std::move(dequeue.data),
                                     .fin = dequeue.fin},
                     FrameProtocol::QMUX);
-      // Without this the app's byte-event registration and keepalive leak.
       if (deliveryCallback) {
-        deliveryCallback->onByteEvent(id, deliveredOffset);
+        auto delivery = std::make_shared<DeliveryEvent>(
+            deliveryCallback, streamId, deliveredOffset);
+        pendingDeliveries_.push_back(delivery);
+        deliveries.push_back(delivery);
+        delivery->cancellation = std::make_unique<folly::CancellationCallback>(
+            cancelToken,
+            [weakSelf, weakDelivery = std::weak_ptr<DeliveryEvent>(delivery)] {
+              auto session = weakSelf.lock();
+              auto event = weakDelivery.lock();
+              if (session && event) {
+                session->executor_->add([session, event] {
+                  session->completeDelivery(event, DeliveryResult::Cancelled);
+                });
+              }
+            });
       }
       wh = sm.nextWritable();
     }
@@ -399,9 +441,35 @@ folly::coro::Task<void> QmuxSession::writeLoop(Ptr self) {
     // Flush all accumulated QMux records in one transport write.
     flushRecord(recordBuf, egressBuf);
     if (!egressBuf.empty()) {
-      auto writeRes = co_await co_awaitTry(
-          transport_->write(egressBuf, config_.writeTimeout));
+      auto onDelivery = [weakSelf = weakSelf,
+                         deliveries](DeliveryResult result) mutable {
+        if (auto session = weakSelf.lock()) {
+          session->executor_->add(
+              [session, deliveries = std::move(deliveries), result] {
+                for (const auto& delivery : deliveries) {
+                  delivery->result = result;
+                  if (delivery->written) {
+                    session->completeDelivery(delivery, result);
+                  }
+                }
+              });
+        }
+      };
+      auto write = deliveries.empty()
+                       ? transport_->write(egressBuf, config_.writeTimeout)
+                       : transport_->write(egressBuf,
+                                           config_.writeTimeout,
+                                           std::move(onDelivery));
+      auto writeRes = co_await co_awaitTry(std::move(write));
       egressBuf.move();
+      for (const auto& delivery : deliveries) {
+        delivery->written = true;
+        if (writeRes.hasException()) {
+          completeDelivery(delivery, DeliveryResult::Cancelled);
+        } else if (delivery->result) {
+          completeDelivery(delivery, *delivery->result);
+        }
+      }
       if (writeRes.hasException()) {
         sm.onCloseSession(
             WtStreamManager::CloseSession{.err = 0, .msg = "write error"});
@@ -417,6 +485,7 @@ folly::coro::Task<void> QmuxSession::writeLoop(Ptr self) {
 
   XLOG(DBG4) << "QmuxSession::writeLoop exiting";
   transport_->shutdownWrite();
+  cancelDeliveries();
   writeLoopFinished();
   co_return;
 }

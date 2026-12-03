@@ -70,6 +70,7 @@ proxygen_add_library(proxygen_transport_qmux_qmux_session
     proxygen_transport_qmux_qmux_framer
     proxygen_transport_qmux_qmux_transport
     mvfst::mvfst_common_events_quic_executor
+    Folly::folly_cancellation_token
 )
 
 proxygen_add_library(proxygen_transport_qmux_qmux_connector

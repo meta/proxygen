@@ -8,6 +8,7 @@
 
 #include <proxygen/lib/transport/qmux/QmuxSession.h>
 
+#include <deque>
 #include <folly/io/IOBufQueue.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/portability/GTest.h>
@@ -18,10 +19,12 @@
 #include <proxygen/lib/transport/qmux/QmuxCodec.h>
 #include <proxygen/lib/transport/qmux/QmuxFramer.h>
 #include <quic/common/events/QuicFollyExecutorImpl.h>
+#include <stdexcept>
 
 using namespace proxygen;
 using namespace proxygen::qmux;
 using proxygen::coro::test::TestCoroTransport;
+using DeliveryResult = QmuxTransport::DeliveryResult;
 
 namespace {
 
@@ -237,6 +240,125 @@ class RecordingByteEventCallback : public WebTransport::ByteEventCallback {
   std::vector<std::pair<quic::StreamId, uint64_t>> canceledEvents;
 };
 
+class ControlledDeliveryTransport : public QmuxTransport {
+ public:
+  explicit ControlledDeliveryTransport(std::unique_ptr<QmuxTransport> transport)
+      : transport_(std::move(transport)) {
+  }
+
+  ~ControlledDeliveryTransport() override {
+    completeDeliveries(DeliveryResult::Cancelled);
+  }
+
+  folly::coro::Task<size_t> read(folly::IOBufQueue& readBuf,
+                                 size_t minReadSize,
+                                 size_t newAllocationSize,
+                                 std::chrono::milliseconds timeout) override {
+    co_return co_await transport_->read(
+        readBuf, minReadSize, newAllocationSize, timeout);
+  }
+
+  folly::coro::Task<folly::Unit> write(
+      folly::IOBufQueue& writeBuf, std::chrono::milliseconds timeout) override {
+    if (failWrites) {
+      throw std::runtime_error("test transport write failed");
+    }
+    co_await transport_->write(writeBuf, timeout);
+    co_return folly::unit;
+  }
+
+  folly::coro::Task<folly::Unit> write(folly::IOBufQueue& writeBuf,
+                                       std::chrono::milliseconds timeout,
+                                       DeliveryCallback callback) override {
+    if (!supportsAcknowledgments) {
+      auto result = co_await folly::coro::co_awaitTry(write(writeBuf, timeout));
+      if (callback) {
+        callback(DeliveryResult::Cancelled);
+      }
+      co_return std::move(result).value();
+    }
+    auto delivery = std::make_shared<PendingDelivery>(std::move(callback));
+    if (delivery->callback) {
+      deliveries_.push_back(delivery);
+    }
+    try {
+      co_await write(writeBuf, timeout);
+    } catch (...) {
+      delivery->complete(DeliveryResult::Cancelled);
+      throw;
+    }
+    co_return folly::unit;
+  }
+
+  void shutdownWrite() override {
+    transport_->shutdownWrite();
+  }
+
+  [[nodiscard]] folly::SocketAddress getLocalAddress() const noexcept override {
+    return transport_->getLocalAddress();
+  }
+
+  [[nodiscard]] folly::SocketAddress getPeerAddress() const noexcept override {
+    return transport_->getPeerAddress();
+  }
+
+  [[nodiscard]] folly::AsyncTransport* getUnderlyingTransport()
+      const noexcept override {
+    return transport_->getUnderlyingTransport();
+  }
+
+  void completeDeliveries(DeliveryResult result) {
+    auto deliveries = std::move(deliveries_);
+    deliveries_.clear();
+    for (auto& delivery : deliveries) {
+      delivery->complete(result);
+    }
+  }
+
+  void completeNextDelivery(DeliveryResult result) {
+    if (!deliveries_.empty()) {
+      auto delivery = std::move(deliveries_.front());
+      deliveries_.pop_front();
+      delivery->complete(result);
+    }
+  }
+
+  bool supportsAcknowledgments{true};
+  bool failWrites{false};
+
+ private:
+  struct PendingDelivery {
+    explicit PendingDelivery(DeliveryCallback cb) : callback(std::move(cb)) {
+    }
+
+    void complete(DeliveryResult result) {
+      if (auto cb = std::move(callback)) {
+        cb(result);
+      }
+    }
+
+    DeliveryCallback callback;
+  };
+
+  std::unique_ptr<QmuxTransport> transport_;
+  std::deque<std::shared_ptr<PendingDelivery>> deliveries_;
+};
+
+class CloseOnDeliveryCallback : public RecordingByteEventCallback {
+ public:
+  explicit CloseOnDeliveryCallback(std::shared_ptr<QmuxSession> session)
+      : session_(std::move(session)) {
+  }
+
+  void onByteEvent(quic::StreamId id, uint64_t offset) noexcept override {
+    RecordingByteEventCallback::onByteEvent(id, offset);
+    session_->closeSession();
+  }
+
+ private:
+  std::shared_ptr<QmuxSession> session_;
+};
+
 //////// Fixture ////////
 
 class QmuxSessionTest : public ::testing::Test {
@@ -245,6 +367,9 @@ class QmuxSessionTest : public ::testing::Test {
     state_ = std::make_unique<TestCoroTransport::State>();
     auto transport = std::make_unique<TestCoroTransport>(&evb_, state_.get());
     transport_ = transport.get();
+    auto deliveryTransport = std::make_unique<ControlledDeliveryTransport>(
+        std::make_unique<FollyQmuxTransport>(std::move(transport)));
+    deliveryTransport_ = deliveryTransport.get();
 
     QxTransportParams selfParams;
     selfParams.initialMaxData = 1 << 20;
@@ -280,16 +405,15 @@ class QmuxSessionTest : public ::testing::Test {
             peerParams.initialMaxStreamDataBidiRemote,
         .peerMaxStreamDataUni = peerParams.initialMaxStreamDataUni};
 
-    session_ = std::make_shared<QmuxSession>(
-        executor_,
-        WtDir::Server,
-        selfParams,
-        std::make_unique<FollyQmuxTransport>(std::move(transport)),
-        std::move(wtConfig),
-        peerParams.maxRecordSize,
-        /*effectiveMaxIdleTimeoutMs=*/0,
-        /*initialIngress=*/nullptr,
-        QmuxSession::Config{});
+    session_ = std::make_shared<QmuxSession>(executor_,
+                                             WtDir::Server,
+                                             selfParams,
+                                             std::move(deliveryTransport),
+                                             std::move(wtConfig),
+                                             peerParams.maxRecordSize,
+                                             /*effectiveMaxIdleTimeoutMs=*/0,
+                                             /*initialIngress=*/nullptr,
+                                             QmuxSession::Config{});
     selfParams_ = selfParams;
     handler_ = std::make_unique<TestWtHandler>();
     session_->setHandler(handler_.get());
@@ -350,6 +474,7 @@ class QmuxSessionTest : public ::testing::Test {
       std::make_shared<quic::QuicFollyExecutorImpl>(&evb_)};
   std::unique_ptr<TestCoroTransport::State> state_;
   TestCoroTransport* transport_{nullptr};
+  ControlledDeliveryTransport* deliveryTransport_{nullptr};
   std::unique_ptr<TestWtHandler> handler_;
   std::shared_ptr<QmuxSession> session_;
   QxTransportParams selfParams_;
@@ -563,12 +688,7 @@ TEST_F(QmuxSessionTest, InitialIngress_IsDrainedOnStartup) {
   drain();
 }
 
-// 10) writeStreamData with a ByteEventCallback fires onByteEvent once the
-//     writeLoop dequeues the buffered write and emits it on the wire.
-//     Regression: the writeLoop previously dropped dequeue.deliveryCallback, so
-//     the app's byte-event registration (and any keepalive it held) leaked and
-//     onByteEvent never fired.
-TEST_F(QmuxSessionTest, WriteWithByteEventCallback_FiresOnByteEvent) {
+TEST_F(QmuxSessionTest, WriteWithByteEventCallback_WaitsForAcknowledgment) {
   auto created = session_->createBidiStream();
   ASSERT_TRUE(created.hasValue());
   const auto streamId = created.value().writeHandle->getID();
@@ -579,17 +699,259 @@ TEST_F(QmuxSessionTest, WriteWithByteEventCallback_FiresOnByteEvent) {
       folly::IOBuf::copyBuffer(payload), /*fin=*/false, &byteEventCb);
   ASSERT_TRUE(writeResult.hasValue());
   drain();
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  EXPECT_TRUE(byteEventCb.canceledEvents.empty());
 
-  // The data reached the wire without error...
   parseWrites();
   EXPECT_TRUE(wire_.cb.connectionErrors.empty());
+  ASSERT_EQ(wire_.cb.streams.size(), 1);
+  EXPECT_EQ(wire_.cb.streams[0].streamId, streamId);
+  EXPECT_EQ(wire_.cb.streams[0]
+                .streamData->cloneCoalescedAsValue()
+                .moveToFbString()
+                .toStdString(),
+            payload);
 
-  // ...and the delivery callback fired exactly once, for this stream, at the
-  // offset of the last delivered byte (payload.size() - 1). Without the fix
-  // byteEvents stays empty.
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+  drain();
+
   ASSERT_EQ(byteEventCb.byteEvents.size(), 1);
   EXPECT_EQ(byteEventCb.byteEvents[0].first, streamId);
   EXPECT_EQ(byteEventCb.byteEvents[0].second, payload.size() - 1);
+  EXPECT_TRUE(byteEventCb.canceledEvents.empty());
+}
+
+TEST_F(QmuxSessionTest, AcknowledgmentDuringWrite_WaitsForWriteCompletion) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  RecordingByteEventCallback byteEventCb;
+  transport_->pauseWrites();
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("error"), false, &byteEventCb)
+                  .hasValue());
+  drain();
+  ASSERT_EQ(state_->writeEvents.size(), 1);
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+  drain();
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  EXPECT_TRUE(byteEventCb.canceledEvents.empty());
+
+  transport_->resumeWrites();
+  drain();
+  ASSERT_EQ(byteEventCb.byteEvents.size(), 1);
+  EXPECT_EQ(byteEventCb.byteEvents[0].second, 4);
+  EXPECT_TRUE(byteEventCb.canceledEvents.empty());
+}
+
+TEST_F(QmuxSessionTest, DeliveryCancellation_CancelsWrittenByteEventOnce) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  const auto streamId = created.value().writeHandle->getID();
+  RecordingByteEventCallback byteEventCb;
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("error"), false, &byteEventCb)
+                  .hasValue());
+  drain();
+
+  deliveryTransport_->completeDeliveries(DeliveryResult::Cancelled);
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+  drain();
+
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  ASSERT_EQ(byteEventCb.canceledEvents.size(), 1);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].first, streamId);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].second, 4);
+}
+
+TEST_F(QmuxSessionTest, WriteFailure_CancelsDequeuedByteEventOnce) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  const auto streamId = created.value().writeHandle->getID();
+  RecordingByteEventCallback byteEventCb;
+  deliveryTransport_->failWrites = true;
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("error"), false, &byteEventCb)
+                  .hasValue());
+  drain();
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+
+  EXPECT_TRUE(state_->writeEvents.empty());
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  ASSERT_EQ(byteEventCb.canceledEvents.size(), 1);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].first, streamId);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].second, 4);
+}
+
+TEST_F(QmuxSessionTest, CloseSession_CancelsWrittenByteEventBeforeLateAck) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  const auto streamId = created.value().writeHandle->getID();
+  RecordingByteEventCallback byteEventCb;
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("error"), false, &byteEventCb)
+                  .hasValue());
+  drain();
+  ASSERT_EQ(state_->writeEvents.size(), 1);
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  EXPECT_TRUE(byteEventCb.canceledEvents.empty());
+
+  ASSERT_TRUE(session_->closeSession().hasValue());
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+  drain();
+
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  ASSERT_EQ(byteEventCb.canceledEvents.size(), 1);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].first, streamId);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].second, 4);
+}
+
+TEST_F(QmuxSessionTest, ResetStream_CancelsWrittenByteEventBeforeLateAck) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  const auto streamId = created.value().writeHandle->getID();
+  RecordingByteEventCallback byteEventCb;
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("error"), false, &byteEventCb)
+                  .hasValue());
+  drain();
+
+  ASSERT_TRUE(created.value().writeHandle->resetStream(42).hasValue());
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+  drain();
+
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  ASSERT_EQ(byteEventCb.canceledEvents.size(), 1);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].first, streamId);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].second, 4);
+}
+
+TEST_F(QmuxSessionTest, DeliveryCallbackClosesSession_CancelsRemainingEvents) {
+  auto first = session_->createBidiStream();
+  auto second = session_->createBidiStream();
+  ASSERT_TRUE(first.hasValue());
+  ASSERT_TRUE(second.hasValue());
+  CloseOnDeliveryCallback firstCallback(session_);
+  CloseOnDeliveryCallback secondCallback(session_);
+  ASSERT_TRUE(first.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("first"), false, &firstCallback)
+                  .hasValue());
+  ASSERT_TRUE(second.value()
+                  .writeHandle
+                  ->writeStreamData(folly::IOBuf::copyBuffer("second"),
+                                    false,
+                                    &secondCallback)
+                  .hasValue());
+  drain();
+  ASSERT_EQ(state_->writeEvents.size(), 1);
+
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+  drain();
+
+  EXPECT_EQ(firstCallback.byteEvents.size() + secondCallback.byteEvents.size(),
+            1);
+  EXPECT_EQ(firstCallback.canceledEvents.size() +
+                secondCallback.canceledEvents.size(),
+            1);
+}
+
+TEST_F(QmuxSessionTest,
+       UnsupportedAcknowledgments_CancelsAfterWriteCompletion) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  RecordingByteEventCallback byteEventCb;
+  deliveryTransport_->supportsAcknowledgments = false;
+  transport_->pauseWrites();
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("error"), false, &byteEventCb)
+                  .hasValue());
+  drain();
+  ASSERT_EQ(state_->writeEvents.size(), 1);
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  EXPECT_TRUE(byteEventCb.canceledEvents.empty());
+
+  transport_->resumeWrites();
+  drain();
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  ASSERT_EQ(byteEventCb.canceledEvents.size(), 1);
+  EXPECT_EQ(byteEventCb.canceledEvents[0].second, 4);
+}
+
+TEST_F(QmuxSessionTest,
+       SeparateTransportWrites_WaitForTheirOwnAcknowledgments) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  const auto streamId = created.value().writeHandle->getID();
+  RecordingByteEventCallback firstCallback;
+  RecordingByteEventCallback secondCallback;
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("first"), false, &firstCallback)
+                  .hasValue());
+  drain();
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(folly::IOBuf::copyBuffer("second"),
+                                    false,
+                                    &secondCallback)
+                  .hasValue());
+  drain();
+  ASSERT_EQ(state_->writeEvents.size(), 2);
+
+  deliveryTransport_->completeNextDelivery(DeliveryResult::Acknowledged);
+  drain();
+  ASSERT_EQ(firstCallback.byteEvents.size(), 1);
+  EXPECT_EQ(firstCallback.byteEvents[0].first, streamId);
+  EXPECT_EQ(firstCallback.byteEvents[0].second, 4);
+  EXPECT_TRUE(secondCallback.byteEvents.empty());
+
+  deliveryTransport_->completeNextDelivery(DeliveryResult::Acknowledged);
+  drain();
+  ASSERT_EQ(secondCallback.byteEvents.size(), 1);
+  EXPECT_EQ(secondCallback.byteEvents[0].first, streamId);
+  EXPECT_EQ(secondCallback.byteEvents[0].second, 10);
+  EXPECT_TRUE(firstCallback.canceledEvents.empty());
+  EXPECT_TRUE(secondCallback.canceledEvents.empty());
+}
+
+TEST_F(QmuxSessionTest, FinWithByteEventCallback_WaitsForAcknowledgment) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  const auto streamId = created.value().writeHandle->getID();
+  RecordingByteEventCallback byteEventCb;
+  ASSERT_TRUE(created.value()
+                  .writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("tail"), true, &byteEventCb)
+                  .hasValue());
+  drain();
+  EXPECT_TRUE(byteEventCb.byteEvents.empty());
+  EXPECT_TRUE(byteEventCb.canceledEvents.empty());
+  parseWrites();
+  ASSERT_EQ(wire_.cb.streams.size(), 1);
+  EXPECT_TRUE(wire_.cb.streams[0].fin);
+
+  deliveryTransport_->completeDeliveries(DeliveryResult::Acknowledged);
+  drain();
+  ASSERT_EQ(byteEventCb.byteEvents.size(), 1);
+  EXPECT_EQ(byteEventCb.byteEvents[0].first, streamId);
+  EXPECT_EQ(byteEventCb.byteEvents[0].second, 3);
   EXPECT_TRUE(byteEventCb.canceledEvents.empty());
 }
 
