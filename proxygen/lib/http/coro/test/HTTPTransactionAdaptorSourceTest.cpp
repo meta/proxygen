@@ -248,6 +248,68 @@ class HTTPTransactionAdaptorSourceTests : public HTTPClientTests {
     evb_.loop();
   }
 
+  folly::coro::Task<void> testEgressTrailers(bool asyncTrailers) {
+    auto ingressSource = adaptor_->getIngressSource();
+    auto req = std::make_unique<HTTPMessage>();
+    req->setMethod(HTTPMethod::GET);
+    req->setURL("https://www.facebook.com/");
+    getHandler()->onHeadersComplete(std::move(req));
+    getHandler()->onEOM();
+    co_await HTTPSourceReader(ingressSource).read();
+
+    HTTPSourceHolder response;
+    folly::coro::Baton* produceTrailers = nullptr;
+    if (asyncTrailers) {
+      auto msg = std::make_unique<HTTPMessage>();
+      msg->setStatusCode(200);
+      auto* source = new AsyncTrailerSource(std::move(msg));
+      produceTrailers = &source->baton_;
+      response = HTTPSourceHolder(source);
+    } else {
+      auto* source = HTTPFixedSource::makeFixedResponse(200, "response body");
+      source->trailers_ = std::make_unique<HTTPHeaders>();
+      source->trailers_->add("Test", "Success");
+      response = HTTPSourceHolder(source);
+    }
+
+    folly::coro::Baton headersSent;
+    folly::coro::Baton trailersSent;
+    bool eomSent = false;
+    InSequence sequence;
+    EXPECT_CALL(*mockTxn_, sendHeadersWithOptionalEOM(_, false))
+        .WillOnce([&](const HTTPMessage& msg, bool) {
+          EXPECT_EQ(msg.getStatusCode(), 200);
+          headersSent.post();
+        });
+    if (!asyncTrailers) {
+      EXPECT_CALL(*mockTxn_, sendBody(_)).WillOnce([](auto body) {
+        EXPECT_EQ(body->moveToFbString(), "response body");
+      });
+    }
+    EXPECT_CALL(*mockTxn_, sendTrailers(_))
+        .WillOnce([&](const HTTPHeaders& trailers) {
+          EXPECT_EQ(trailers.getSingleOrEmpty("Test"), "Success");
+          trailersSent.post();
+        });
+    EXPECT_CALL(*mockTxn_, sendEOM()).WillOnce([&] {
+      eomSent = true;
+      getHandler()->detachTransaction();
+    });
+
+    adaptor_->setEgressSource(std::move(response));
+    co_await headersSent;
+    if (produceTrailers) {
+      EXPECT_FALSE(eomSent);
+      produceTrailers->post();
+    }
+    co_await trailersSent;
+    co_await folly::coro::co_reschedule_on_current_executor;
+    EXPECT_TRUE(eomSent);
+    if (!eomSent) {
+      getHandler()->detachTransaction();
+    }
+  }
+
   folly::HHWheelTimer::UniquePtr wheelTimer_;
   HTTP2PriorityQueue downstreamEgressQueue_;
   HTTP2PriorityQueue upstreamEgressQueue_;
@@ -382,6 +444,14 @@ CO_TEST_P_X(HTTPTransactionAdaptorSourceTests, EgressFlow) {
     getHandler()->detachTransaction();
   });
   adaptor_->setEgressSource(std::move(response));
+}
+
+CO_TEST_P_X(HTTPTransactionAdaptorSourceTests, EgressTrailersEndsMessage) {
+  co_await testEgressTrailers(false);
+}
+
+CO_TEST_P_X(HTTPTransactionAdaptorSourceTests, EgressAsyncTrailersEndsMessage) {
+  co_await testEgressTrailers(true);
 }
 
 CO_TEST_P_X(HTTPTransactionAdaptorSourceTests, EgressBackPressure) {

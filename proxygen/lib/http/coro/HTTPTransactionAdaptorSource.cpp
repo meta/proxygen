@@ -193,6 +193,7 @@ folly::coro::Task<void> HTTPTransactionAdaptorSource::egressLoop() {
           return;
         }
         txn_->sendTrailers(*trailers);
+        txn_->sendEOM();
       })
       .onError([&, token = cancelSource_.getToken()](
                    HTTPSourceReader::ErrorContext /* ctx */,
