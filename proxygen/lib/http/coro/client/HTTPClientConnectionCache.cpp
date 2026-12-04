@@ -40,7 +40,8 @@ std::string makePoolKey(folly::StringPiece address,
       connParams->fizzContextAndVerifier.fizzContext.get(),
       connParams->fizzContextAndVerifier.fizzCertVerifier.get());
   folly::ByteRange br(reinterpret_cast<const uint8_t *>(&hash), sizeof(size_t));
-  return folly::to<std::string>(folly::hexlify(br), "/", id);
+  return folly::to<std::string>(
+      folly::hexlify(br), "/", connParams->bindAddr.describe(), "/", id);
 }
 
 } // namespace
