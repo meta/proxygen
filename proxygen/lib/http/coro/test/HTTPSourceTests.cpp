@@ -1753,7 +1753,7 @@ CO_TEST(ConsumerProducer, TestHTTPStreamSourceHolderDestructor) {
   });
 
   auto consumerTask = co_withExecutor(
-      consumerAndProducerEvb.getEventBase(),
+      consumerAndProducerEvb.getEventBaseKeepAlive(),
       folly::coro::co_invoke([streamSourceHolder]() -> folly::coro::Task<void> {
         auto maybeHeaders =
             co_await co_awaitTry(streamSourceHolder->get()->readHeaderEvent());

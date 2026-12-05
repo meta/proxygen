@@ -170,8 +170,8 @@ TEST_F(CoroDNSResolverTest, UserSuppliedDnsResolver) {
 TEST(SingletonTest, DnsSingletonShutdown) {
   // request global IOExecutor backed by singleton (order matters, this
   // construction must occur first)
-  auto* evb = folly::getGlobalIOExecutor()->getEventBase();
-  auto keepalive = folly::Executor::getKeepAliveToken(evb);
+  auto keepalive = folly::getGlobalIOExecutor()->getEventBaseKeepAlive();
+  auto* evb = keepalive.get();
 
   folly::via(evb).then([evb, keepalive](auto&&) {
     // coroutine to invoke CoroDNSResolver::resolveHost(...)
