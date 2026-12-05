@@ -15,6 +15,7 @@
 #include <folly/concurrency/AtomicSharedPtr.h>
 #include <folly/io/async/EventBaseLocal.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
+#include <glog/logging.h>
 #include <proxygen/httpserver/samples/hq/FizzContext.h>
 #include <proxygen/httpserver/samples/hq/HQParams.h>
 #include <proxygen/lib/http/codec/H3EarlyDataHandler.h>

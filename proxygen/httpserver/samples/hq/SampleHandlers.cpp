@@ -9,6 +9,7 @@
 #include <proxygen/httpserver/samples/hq/SampleHandlers.h>
 
 #include <folly/String.h>
+#include <glog/logging.h>
 #include <proxygen/lib/utils/Logging.h>
 #include <string>
 

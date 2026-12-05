@@ -56,6 +56,7 @@ proxygen_add_library(proxygen_hq_server
     Folly::folly_network_address
     Folly::folly_optional
     Folly::folly_io_async_async_base
+    glog::glog
 )
 
 proxygen_add_library(proxygen_hq_samples

@@ -17,6 +17,7 @@
 
 #include <folly/io/async/EventBaseLocal.h>
 #include <folly/system/HardwareConcurrency.h>
+#include <glog/logging.h>
 #include <proxygen/httpserver/samples/hq/FizzContext.h>
 #include <proxygen/httpserver/samples/hq/H1QDownstreamSession.h>
 #include <proxygen/httpserver/samples/hq/HQLoggerHelper.h>

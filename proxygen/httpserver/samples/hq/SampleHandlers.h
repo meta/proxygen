@@ -16,6 +16,7 @@
 #include <folly/futures/Future.h>
 #include <folly/io/IOBuf.h>
 #include <functional>
+#include <glog/logging.h>
 #include <mutex>
 #include <proxygen/lib/http/HTTPException.h>
 #include <proxygen/lib/http/HTTPMessage.h>
