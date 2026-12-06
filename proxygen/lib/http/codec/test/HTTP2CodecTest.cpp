@@ -528,6 +528,49 @@ TEST_F(HTTP2CodecTest, ErrorContextNeverCarriesPeerBytes) {
   EXPECT_THAT(callbacks_.lastParseError->what(), HasSubstr("x-evil"));
 }
 
+TEST_F(HTTP2CodecTest, ConnectionSpecificFieldsRejected) {
+  static const std::string kMethod("POST");
+  static const std::string kPath("/");
+  static const std::string kScheme("http");
+  static const std::string kAuthority("www.foo.com");
+  static const std::vector<std::pair<std::string, std::string>> kFields = {
+      {"transfer-encoding", "chunked"},
+      {"upgrade", "websocket"},
+      {"keep-alive", "timeout=5"},
+      {"proxy-connection", "keep-alive"},
+      {"connection", "keep-alive"},
+  };
+
+  uint32_t stream = 1;
+  for (const auto& field : kFields) {
+    std::vector<proxygen::compress::Header> allHeaders = {
+        Header::makeHeaderForTest(headers::kMethod, kMethod),
+        Header::makeHeaderForTest(headers::kPath, kPath),
+        Header::makeHeaderForTest(headers::kScheme, kScheme),
+        Header::makeHeaderForTest(headers::kAuthority, kAuthority),
+        Header::makeHeaderForTest(field.first, field.second),
+    };
+    HPACKCodec headerCodec(TransportDirection::UPSTREAM);
+    writeHeaders(output_,
+                 headerCodec.encode(allHeaders),
+                 stream,
+                 http2::kNoPadding,
+                 true,
+                 true);
+    parse();
+
+    EXPECT_EQ(callbacks_.headersComplete, 0) << field.first;
+    EXPECT_EQ(callbacks_.streamErrors, 1) << field.first;
+    EXPECT_EQ(callbacks_.sessionErrors, 0) << field.first;
+    ASSERT_NE(callbacks_.lastParseError, nullptr) << field.first;
+    EXPECT_EQ(callbacks_.lastParseError->getContext(),
+              "connection-header-forbidden")
+        << field.first;
+    callbacks_.reset();
+    stream += 2;
+  }
+}
+
 TEST_F(HTTP2CodecTest, BasicConnect) {
   std::string authority = "myhost:1234";
   HTTPMessage request;
