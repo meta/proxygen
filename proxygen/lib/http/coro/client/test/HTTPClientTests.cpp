@@ -509,10 +509,13 @@ CO_TEST_P_X(HTTPClientTests, MigrateSessionEvb) {
   folly::EventBase* evb{nullptr};
 
   for (uint8_t numRequests = 0; numRequests < 100; numRequests++) {
-    evb = scopedEvbs[numRequests % scopedEvbs.size()].getEventBase();
+    auto evbKeepAlive =
+        scopedEvbs[numRequests % scopedEvbs.size()].getEventBaseKeepAlive();
+    evb = evbKeepAlive.get();
 
     co_await co_withExecutor(
-        evb, folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        std::move(evbKeepAlive),
+        folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
           // attach evb must be invoked from current evb
           sess->attachEvb(evb);
 
