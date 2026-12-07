@@ -291,7 +291,7 @@ class FakeStreamHandle
     }
   }
 
-  GenericApiRet resetStream(uint32_t err) override {
+  GenericApiRet resetStream(uint32_t err, bool /*reliable*/ = false) override {
     resetCount_++;
     cancelDeliveryCallbacks();
 

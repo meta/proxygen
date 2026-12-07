@@ -264,7 +264,7 @@ class WebTransportImpl
         bool checkpoint) override;
 
     folly::Expected<folly::Unit, WebTransport::ErrorCode> resetStream(
-        uint32_t errorCode) override {
+        uint32_t errorCode, bool /*reliable*/ = false) override {
       return impl_.resetWebTransportEgress(id_, errorCode);
     }
 

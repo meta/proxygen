@@ -202,7 +202,8 @@ struct WriteHandle : public WebTransport::StreamWriteHandle {
       bool fin,
       WebTransport::ByteEventCallback* byteEventCallback,
       bool checkpoint) override;
-  folly::Expected<folly::Unit, ErrCode> resetStream(uint32_t error) override;
+  folly::Expected<folly::Unit, ErrCode> resetStream(
+      uint32_t error, bool reliable = false) override;
   folly::Expected<folly::Unit, ErrCode> setPriority(
       quic::PriorityQueue::Priority priority) override;
   folly::Expected<folly::SemiFuture<uint64_t>, ErrCode> awaitWritable()
@@ -1081,7 +1082,7 @@ WriteHandle::writeStreamData(std::unique_ptr<folly::IOBuf> data,
 }
 
 folly::Expected<folly::Unit, WriteHandle::ErrCode> WriteHandle::resetStream(
-    uint32_t error) {
+    uint32_t error, bool /*reliable*/) {
   if (state_ == WriteHandleState::Closed) { // nothing to do
     return folly::makeUnexpected(WriteHandle::ErrCode::SEND_ERROR);
   }

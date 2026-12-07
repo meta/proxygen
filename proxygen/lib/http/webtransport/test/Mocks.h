@@ -49,7 +49,7 @@ class MockStreamWriteHandle : public WebTransport::StreamWriteHandle {
       awaitWritable,
       ());
 
-  MOCK_METHOD(GenericApiRet, resetStream, (uint32_t));
+  MOCK_METHOD(GenericApiRet, resetStream, (uint32_t, bool));
   MOCK_METHOD(GenericApiRet, setPriority, (quic::PriorityQueue::Priority));
   MOCK_METHOD(quic::PriorityQueue::Priority, getPriority, (), (const));
 };

@@ -215,7 +215,7 @@ class WebTransport {
 
     // Reset the stream with the given error
     virtual folly::Expected<folly::Unit, ErrorCode> resetStream(
-        uint32_t error) = 0;
+        uint32_t error, bool reliable = false) = 0;
 
     virtual folly::Expected<folly::Unit, ErrorCode> setPriority(
         quic::PriorityQueue::Priority priority) {
