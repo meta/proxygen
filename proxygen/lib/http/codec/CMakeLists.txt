@@ -42,7 +42,6 @@ proxygen_add_library(proxygen_http_codec_codec_common
     HTTPSettings.cpp
     HeaderDecodeInfo.cpp
   DEPS
-    Folly::folly_conv
     Folly::folly_string
     glog::glog
   EXPORTED_DEPS
@@ -61,6 +60,7 @@ proxygen_add_library(proxygen_http_codec_codec_common
     proxygen_http_message
     proxygen_utils_export
     proxygen_utils_filter_chain
+    Folly::folly_conv
     Folly::folly_io_iobuf
     Folly::folly_lang_assume
     Folly::folly_optional
