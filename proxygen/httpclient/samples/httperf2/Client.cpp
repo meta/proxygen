@@ -8,7 +8,6 @@
 
 #include <proxygen/httpclient/samples/httperf2/Client.h>
 
-#include <boost/cast.hpp>
 #include <fizz/backend/openssl/certificate/CertUtils.h>
 #include <fizz/util/Status.h>
 #include <folly/FileUtil.h>
