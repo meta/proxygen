@@ -478,9 +478,16 @@ TEST_P(HTTPDownstreamSessionTest, Simple) {
 
   evb_.loop();
   expectResponseHeaders(
-      id, [](HTTPCodec::StreamID, std::shared_ptr<HTTPMessage> response) {
+      id, [this](HTTPCodec::StreamID, std::shared_ptr<HTTPMessage> response) {
         EXPECT_EQ(response->getStatusCode(), 200);
-        EXPECT_FALSE(response->getHeaders().exists(HTTP_HEADER_PRIORITY));
+        if (isHQ()) {
+          // An unset transport priority echoes the (u=3,i) queue default.
+          EXPECT_EQ(
+              response->getHeaders().getSingleOrEmpty(HTTP_HEADER_PRIORITY),
+              "u=3,i");
+        } else {
+          EXPECT_FALSE(response->getHeaders().exists(HTTP_HEADER_PRIORITY));
+        }
       });
   expectResponseBody(id);
   expectResponseEOM(id);
@@ -4112,6 +4119,39 @@ TEST_P(HQDownstreamSessionTest, PriorityLookupFailureOmitsResponseHeader) {
       id, [](HTTPCodec::StreamID, std::shared_ptr<HTTPMessage> response) {
         EXPECT_EQ(response->getStatusCode(), 200);
         EXPECT_FALSE(response->getHeaders().exists(HTTP_HEADER_PRIORITY));
+      });
+  expectResponseBody(id);
+  expectResponseEOM(id);
+  parseOutputHQ();
+}
+
+TEST_P(HQDownstreamSessionTest, UnsetTransportPriorityEchoesDefault) {
+  // A request without a Priority header leaves the transport priority unset.
+  // The unset value converts to the queue default (u=3,i), which the response
+  // echoes, matching HQDownstreamSession behavior.
+  const auto id = sendRequestHeader(getGetRequest(), true, true);
+  EXPECT_CALL(*muxTransport_->getSocket(), getStreamPriority(id))
+      .WillOnce(Return(
+          quic::Expected<quic::PriorityQueue::Priority, quic::LocalErrorCode>{
+              quic::PriorityQueue::Priority{}}));
+
+  auto handler =
+      addSimpleStrictHandler([this](folly::EventBase *,
+                                    HTTPSessionContextPtr,
+                                    HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        generateGoaway(0, ErrorCode::NO_ERROR);
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+
+  transport_->addReadEvent(id, writeBuf_.move(), true);
+  evb_.loop();
+  expectResponseHeaders(
+      id, [](HTTPCodec::StreamID, std::shared_ptr<HTTPMessage> response) {
+        EXPECT_EQ(response->getStatusCode(), 200);
+        EXPECT_EQ(response->getHeaders().getSingleOrEmpty(HTTP_HEADER_PRIORITY),
+                  "u=3,i");
       });
   expectResponseBody(id);
   expectResponseEOM(id);

@@ -1914,17 +1914,20 @@ void HTTPCoroSession::maybeAddEgressPriorityHeaders(
     HTTPHeaders& headers, HTTPCodec::StreamID streamId) const {
   if (isDownstream() && isHQCodecProtocol(codec_.getProtocol()) &&
       !headers.exists(HTTP_HEADER_PRIORITY)) {
-    const auto priority = CHECK_NOTNULL(getQUICTransport())
-                              ->getStreamPriority(streamId)
-                              .value_or(quic::PriorityQueue::Priority{});
-    if (priority.isInitialized()) {
-      const quic::HTTPPriorityQueue::Priority httpPri(priority);
-      headers.add(HTTP_HEADER_PRIORITY,
-                  httpPriorityToString(HTTPPriority(httpPri->urgency,
-                                                    httpPri->incremental,
-                                                    httpPri->order,
-                                                    httpPri->paused)));
+    auto priority =
+        CHECK_NOTNULL(getQUICTransport())->getStreamPriority(streamId);
+    if (!priority) {
+      // Failed lookup: omit the header.
+      return;
     }
+    // An unset transport priority converts to the queue default (u=3,i),
+    // restoring the HQDownstreamSession echo for headerless requests.
+    const quic::HTTPPriorityQueue::Priority httpPri(*priority);
+    headers.add(HTTP_HEADER_PRIORITY,
+                httpPriorityToString(HTTPPriority(httpPri->urgency,
+                                                  httpPri->incremental,
+                                                  httpPri->order,
+                                                  httpPri->paused)));
   }
 }
 
