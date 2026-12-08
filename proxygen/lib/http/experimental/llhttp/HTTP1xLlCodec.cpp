@@ -273,9 +273,9 @@ void HTTP1xLlCodec::onParserError() {
     errorMsg = folly::to<std::string>(
         errorMsg, " [Context]=", ingressState_.errorContext);
   }
-  LOG(ERROR) << "HTTP1xLlCodec ingress error: " << llhttp_errno_name(err) << " "
-             << (reason ? reason : "")
-             << " [Context]=" << ingressState_.errorContext;
+  VLOG(4) << "HTTP1xLlCodec ingress error: " << llhttp_errno_name(err) << " "
+          << (reason ? reason : "")
+          << " [Context]=" << ingressState_.errorContext;
   HTTPException error(HTTPException::Direction::INGRESS, errorMsg);
   if (!ingressState_.errorContext.empty()) {
     error.setContext(ingressState_.errorContext);
