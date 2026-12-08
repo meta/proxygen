@@ -259,8 +259,21 @@ size_t HQControlCodec::generateSettings(folly::IOBufQueue& writeBuf) {
 size_t HQControlCodec::generatePriority(folly::IOBufQueue& writeBuf,
                                         StreamID stream,
                                         HTTPPriority priority) {
-  auto updateString = folly::to<std::string>(
-      "u=", priority.urgency, (priority.incremental ? ",i" : ""));
+  // Unlike httpPriorityToString, this leaves out the order (o) and paused (p)
+  // parameters, which PRIORITY_UPDATE has never carried.
+  const auto updateString = [&priority]() {
+    auto value = folly::to<std::string>("u=", priority.urgency);
+    if (priority.incremental) {
+      value += ",i";
+    }
+    if (priority.requiredBps) {
+      folly::toAppend(",r=", *priority.requiredBps, &value);
+    }
+    if (priority.burstBytes) {
+      folly::toAppend(",b=", *priority.burstBytes, &value);
+    }
+    return value;
+  }();
   auto writeRet = hq::writePriorityUpdate(writeBuf, stream, updateString);
   if (!writeRet) {
     LOG(ERROR) << "error writing priority update, stream=" << stream

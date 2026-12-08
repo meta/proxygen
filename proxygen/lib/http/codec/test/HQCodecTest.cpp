@@ -215,6 +215,40 @@ TEST_F(HQCodecTest, PriorityUpdate) {
   EXPECT_TRUE(callbacks_.incremental);
 }
 
+TEST_F(HQCodecTest, PriorityUpdateCarriesRateAndBurst) {
+  IOBufQueue generated{IOBufQueue::cacheChainLength()};
+  upstreamControlCodec_.generatePriority(
+      generated, 123, HTTPPriority(5, true, 0, false, 1000000, 250000));
+
+  IOBufQueue expected{IOBufQueue::cacheChainLength()};
+  writePriorityUpdate(expected, 123, "u=5,i,r=1000000,b=250000");
+  EXPECT_EQ(generated.move()->moveToFbString(),
+            expected.move()->moveToFbString());
+}
+
+TEST_F(HQCodecTest, PriorityUpdateWithoutRateOrBurstIsUnchanged) {
+  IOBufQueue generated{IOBufQueue::cacheChainLength()};
+  upstreamControlCodec_.generatePriority(generated, 123, HTTPPriority(5, true));
+
+  IOBufQueue expected{IOBufQueue::cacheChainLength()};
+  writePriorityUpdate(expected, 123, "u=5,i");
+  EXPECT_EQ(generated.move()->moveToFbString(),
+            expected.move()->moveToFbString());
+}
+
+TEST_F(HQCodecTest, PriorityUpdateLeavesOutOrderAndPaused) {
+  IOBufQueue generated{IOBufQueue::cacheChainLength()};
+  upstreamControlCodec_.generatePriority(
+      generated,
+      123,
+      HTTPPriority(5, true, 7 /* orderId */, true /* paused */));
+
+  IOBufQueue expected{IOBufQueue::cacheChainLength()};
+  writePriorityUpdate(expected, 123, "u=5,i");
+  EXPECT_EQ(generated.move()->moveToFbString(),
+            expected.move()->moveToFbString());
+}
+
 TEST_F(HQCodecTest, DataFrameStreaming) {
   auto data1 = makeBuf(500);
   auto data2 = makeBuf(500);
