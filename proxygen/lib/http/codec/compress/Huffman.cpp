@@ -10,20 +10,15 @@
 
 #include <array>
 #include <folly/Indestructible.h>
-#include <folly/container/Reserve.h>
+#include <folly/lang/Bits.h>
 #include <folly/portability/Sockets.h>
 
 using std::pair;
 
 namespace proxygen::huffman {
 
-// These constants were decided upon empirically
-constexpr static uint32_t kHuffmanDecodeSpaceNumerator = 3;
-constexpr static uint32_t kHuffmanDecodeSpaceDenominator = 2;
-
-// Decoded characters are batched into a stack buffer of this size before
-// being appended to the output string.
-constexpr static uint32_t kHuffmanDecodeOutputBufferSize = 1024;
+// Length of the shortest code in the HPACK Huffman table.
+constexpr static uint32_t kMinCodeBits = 5;
 
 HuffTree::HuffTree(const uint32_t* codes, const uint8_t* bits)
     : codes_(codes), bits_(bits) {
@@ -38,56 +33,54 @@ HuffTree::HuffTree(const HuffTree& tree)
 bool HuffTree::decode(const uint8_t* buf,
                       uint32_t size,
                       folly::fbstring& literal) const {
-  folly::grow_capacity_by(
-      literal,
-      (size * kHuffmanDecodeSpaceNumerator) / kHuffmanDecodeSpaceDenominator);
+  // Every symbol takes at least kMinCodeBits bits; end-of-buffer padding can
+  // complete at most one more.
+  const size_t base = literal.size();
+  literal.resize_without_initialization(base +
+                                        (size_t{size} * 8) / kMinCodeBits + 1);
+  char* const start = &literal[base];
+  char* out = start;
   const SuperHuffNode* snode = &table_[0];
-  uint32_t w = 0;
+  // the low `wbits` bits of `w` are unconsumed input, higher bits are stale
+  uint64_t w = 0;
   uint32_t wbits = 0;
   uint32_t i = 0;
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init): written before read
-  std::array<char, kHuffmanDecodeOutputBufferSize> outBuf;
-  uint32_t outPos = 0;
-  while (i < size || wbits > 0) {
-    // decide if we need to load more bits using an 8-bit chunk
-    if (i < size && wbits < 8) {
-      w = (w << 8) | buf[i];
-      wbits += 8;
-      i++;
-    }
-    // key is used for performing the indexed lookup
-    uint32_t key;
-    if (wbits >= 8) {
-      key = w >> (wbits - 8);
+  for (;;) {
+    if (i + sizeof(uint64_t) <= size) {
+      const uint32_t n = (63 - wbits) >> 3;
+      w = (w << (8 * n)) |
+          (folly::Endian::big(folly::loadUnaligned<uint64_t>(buf + i)) >>
+           (64 - 8 * n));
+      i += n;
+      wbits += 8 * n;
     } else {
-      // this the case we're at the end of the buffer
-      uint8_t xbits = 8 - wbits;
-      w = (w << xbits) | ((1 << xbits) - 1);
-      key = w;
+      while (i < size && wbits <= 56) {
+        w = (w << 8) | buf[i++];
+        wbits += 8;
+      }
+    }
+    if (wbits < 8) {
+      if (wbits == 0) {
+        break;
+      }
+      // end of the buffer: pad with ones, the EOS prefix
+      const uint32_t xbits = 8 - wbits;
+      w = (w << xbits) | ((1u << xbits) - 1);
       wbits = 8;
     }
-    // perform the indexed lookup
-    const HuffNode& node = snode->index[key];
-    if (node.isLeaf()) {
-      // final node, we can emit the character
-      outBuf[outPos++] = static_cast<char>(node.data.ch);
-      if (outPos == kHuffmanDecodeOutputBufferSize) {
-        literal.append(outBuf.data(), outPos);
-        outPos = 0;
+    do {
+      const HuffNode node = snode->index[(w >> (wbits - 8)) & 0xFF];
+      if (node.isLeaf()) {
+        *out++ = static_cast<char>(node.data.ch);
+        wbits -= node.metadata.bits;
+        snode = &table_[0];
+      } else {
+        wbits -= 8;
+        snode = &table_[node.data.superNodeIndex];
       }
-      wbits -= node.metadata.bits;
-      snode = &table_[0];
-    } else {
-      // this is a branch, so we just need to move one level
-      wbits -= 8;
-      snode = &table_[node.data.superNodeIndex];
-    }
-    // remove what we've just used
-    w = w & ((1 << wbits) - 1);
+    } while (wbits >= 8);
   }
-  if (outPos > 0) {
-    literal.append(outBuf.data(), outPos);
-  }
+  literal.resize_without_initialization(base + (out - start));
   return true;
 }
 
