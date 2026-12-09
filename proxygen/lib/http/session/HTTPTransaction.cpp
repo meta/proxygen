@@ -595,15 +595,25 @@ void HTTPTransaction::updateReadTimeout() {
 }
 
 void HTTPTransaction::markIngressComplete() {
-  VLOG(4) << "Marking ingress complete on " << *this;
+  VLOG(4) << "Marking ingress complete on " << *this << " txn=" << this
+          << " discarded_ingress_body_bytes="
+          << (deferredIngress_ ? recvWindow_.getOutstanding() : 0)
+          << " ingress_eom_seen=" << isIngressEOMSeen()
+          << " ingress_state=" << ingressState_;
   ingressState_ = IngressSmState::ReceivingDone;
   deferredIngress_.reset();
   cancelTimeout();
 }
 
 void HTTPTransaction::markEgressComplete() {
-  VLOG(4) << "Marking egress complete on " << *this;
   auto pendingBytes = getOutstandingEgressBodyBytes();
+  VLOG(4) << "Marking egress complete on " << *this << " txn=" << this
+          << " discarded_egress_body_bytes=" << pendingBytes
+          << " body_bytes_encoded=" << bodyBytesEgressed_
+          << " egress_eom_queued=" << isEgressEOMQueued()
+          << " egress_state=" << egressState_
+          << " egress_paused=" << egressPaused_
+          << " send_window=" << sendWindow_.getSize();
   if (pendingBytes) {
     int64_t deferredEgressBodyBytes = folly::to<int64_t>(pendingBytes);
     transport_.notifyEgressBodyBuffered(-deferredEgressBodyBytes);
@@ -689,6 +699,13 @@ void HTTPTransaction::onError(const HTTPException& error) {
 
 void HTTPTransaction::processIngressError(const HTTPException& error) {
   DestructorGuard g(this);
+  VLOG(4) << "Processing ingress error on " << *this << " txn=" << this
+          << " proxygen_error=" << getErrorString(error.getProxygenError())
+          << " codec_error="
+          << (error.hasCodecStatusCode()
+                  ? getErrorCodeString(error.getCodecStatusCode())
+                  : "none")
+          << " direction=" << static_cast<int>(error.getDirection());
 
   const bool wasAborted = aborted_; // see comment below
   const bool wasEgressComplete = isEgressComplete();
@@ -1501,6 +1518,9 @@ void HTTPTransaction::sendAbort(ErrorCode statusCode) {
 
 size_t HTTPTransaction::sendAbortImpl(ErrorCode statusCode) {
   DestructorGuard g(this);
+  VLOG(4) << "Sending abort on " << *this << " txn=" << this
+          << " code=" << getErrorCodeString(statusCode)
+          << " already_aborted=" << aborted_;
   markIngressComplete();
   markEgressComplete();
   if (aborted_) {
