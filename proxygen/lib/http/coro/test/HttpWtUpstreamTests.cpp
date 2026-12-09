@@ -12,6 +12,7 @@
 #include "proxygen/lib/http/coro/test/Mocks.h"
 #include "proxygen/lib/http/coro/util/test/TestHelpers.h"
 #include <folly/coro/Baton.h>
+#include <folly/coro/Sleep.h>
 #include <proxygen/lib/http/codec/HQFramer.h>
 #include <proxygen/lib/http/codec/HTTP2Codec.h>
 #include <proxygen/lib/http/codec/webtransport/WebTransportCapsuleCodec.h>
@@ -1107,6 +1108,59 @@ class H3WtTest : public HttpWtUpstreamSessionTest {
   TestCoroMultiplexTransport* muxTp{nullptr};
   quic::StreamId connectStreamId_{0};
 };
+
+CO_TEST_P_X(H3WtTest, DrainPreservesSiblingStreamsPastGoawayTimeout) {
+  // The existing CONNECT has a long read deadline; the drain timer is short.
+  session_->setConnectionReadTimeout(std::chrono::seconds(5));
+  co_await establishWtSession();
+  CO_ASSERT_NE(dynamic_cast<HTTPQuicCoroSession*>(session_), nullptr);
+  auto& driver = muxTp->socketDriver_;
+  driver.setMaxUniStreams(100);
+  driver.setMaxBidiStreams(100);
+
+  HTTPMessage msg;
+  msg.setMethod(HTTPMethod::CONNECT);
+  msg.setUpgradeProtocol("webtransport");
+  auto reservation = session_->reserveRequest();
+  CO_ASSERT_TRUE(reservation.hasValue());
+  auto refused =
+      co_withExecutor(&evb_,
+                      session_->sendWtReq(
+                          std::move(*reservation), msg, DummyWtHandler::make()))
+          .start();
+  co_await rescheduleN(1);
+  deliverRespHeaders(4, makeResponse(503), true);
+  auto response = co_await std::move(refused);
+  EXPECT_EQ(response.resp->getStatusCode(), 503);
+  EXPECT_EQ(response.wt, nullptr);
+
+  session_->setConnectionReadTimeout(std::chrono::milliseconds(20));
+  codec_->enableDoubleGoawayDrain();
+  session_->initiateDrain();
+  EXPECT_TRUE(codec_->isWaitingToDrain());
+  EXPECT_FALSE(session_->reserveRequest().hasValue());
+  co_await folly::coro::sleep(std::chrono::milliseconds(80));
+  co_await rescheduleN(2);
+  EXPECT_FALSE(codec_->isWaitingToDrain());
+  EXPECT_FALSE(wtHandlerCtx->err.has_value());
+  EXPECT_FALSE(driver.streams_[connectStreamId_].error.has_value());
+
+  // New subscriptions on the established sibling still open native QUIC
+  // streams even after HTTP GOAWAY has completed its drain timer.
+  auto uni = wt->createUniStream();
+  auto bidi = wt->createBidiStream();
+  CO_ASSERT_TRUE(uni.hasValue());
+  CO_ASSERT_TRUE(bidi.hasValue());
+  const auto uniId = (*uni)->getID();
+  const auto bidiId = bidi->writeHandle->getID();
+  EXPECT_TRUE((*uni)->writeStreamData(makeBuf(10), true, nullptr).hasValue());
+  EXPECT_TRUE(bidi->writeHandle->writeStreamData(makeBuf(10), true, nullptr)
+                  .hasValue());
+  co_await rescheduleN(2);
+  EXPECT_FALSE(driver.streams_[uniId].error.has_value());
+  EXPECT_FALSE(driver.streams_[bidiId].error.has_value());
+  EXPECT_FALSE(wtHandlerCtx->err.has_value());
+}
 
 CO_TEST_P_X(H3WtTest, RoutesPeerStreams) {
   co_await establishWtSession();
