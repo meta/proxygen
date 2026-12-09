@@ -63,14 +63,14 @@ std::unique_ptr<IOBuf> ZlibStreamDecompressor::decompress(const IOBuf* in) {
   const IOBuf* crtBuf = in;
   size_t offset = 0;
   while (true) {
-    // Advance to the next IOBuf if necessary
+    // Advance past any empty IOBufs to the next buffer with unread bytes
     DCHECK_GE(crtBuf->length(), offset);
-    if (crtBuf->length() == offset) {
+    while (crtBuf->length() == offset) {
       crtBuf = crtBuf->next();
       offset = 0;
       if (crtBuf == in) {
         // We hit the end of the IOBuf chain, and are done.
-        break;
+        return out;
       }
     }
 
@@ -123,8 +123,6 @@ std::unique_ptr<IOBuf> ZlibStreamDecompressor::decompress(const IOBuf* in) {
       return out;
     }
   }
-
-  return out;
 }
 
 } // namespace proxygen::decompression

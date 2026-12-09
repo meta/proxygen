@@ -359,3 +359,87 @@ TEST_F(ZlibTests, MaxIngressBytes_CorruptInputStillFails) {
   EXPECT_TRUE(zd->hasError());
   EXPECT_EQ(decompressed, nullptr);
 }
+
+TEST_F(ZlibTests, DecompressChainWithTrailingEmptyIOBufMidStream) {
+  auto original = makeBuf(4096);
+  auto compressed = compressBuf(CompressionType::GZIP, original);
+  ASSERT_NE(compressed, nullptr);
+  auto coalesced = compressed->coalesce();
+  const size_t split = coalesced.size() / 2;
+
+  auto firstChunk = IOBuf::copyBuffer(coalesced.data(), split);
+  firstChunk->appendToChain(IOBuf::create(0));
+  auto secondChunk =
+      IOBuf::copyBuffer(coalesced.data() + split, coalesced.size() - split);
+
+  proxygen::decompression::ZlibStreamDecompressor zd(CompressionType::GZIP);
+  auto out1 = zd.decompress(firstChunk.get());
+  ASSERT_FALSE(zd.hasError()) << "Decompression error. r=" << zd.getStatus();
+  ASSERT_NE(out1, nullptr);
+
+  auto out2 = zd.decompress(secondChunk.get());
+  ASSERT_FALSE(zd.hasError()) << "Decompression error. r=" << zd.getStatus();
+  ASSERT_NE(out2, nullptr);
+  EXPECT_TRUE(zd.finished());
+
+  out1->appendToChain(std::move(out2));
+  EXPECT_EQ(out1->to<std::string>(), original->to<std::string>());
+}
+
+TEST_F(ZlibTests, DecompressChainWithMiddleAndLeadingEmptyIOBufs) {
+  auto original = makeBuf(4096);
+  auto compressed = compressBuf(CompressionType::GZIP, original);
+  ASSERT_NE(compressed, nullptr);
+  auto coalesced = compressed->coalesce();
+  const size_t split = coalesced.size() / 2;
+
+  auto chain = IOBuf::create(0);
+  chain->appendToChain(IOBuf::create(0));
+  chain->appendToChain(IOBuf::copyBuffer(coalesced.data(), split));
+  chain->appendToChain(IOBuf::create(0));
+  chain->appendToChain(IOBuf::create(0));
+  chain->appendToChain(
+      IOBuf::copyBuffer(coalesced.data() + split, coalesced.size() - split));
+
+  proxygen::decompression::ZlibStreamDecompressor zd(CompressionType::GZIP);
+  auto out = zd.decompress(chain.get());
+  ASSERT_FALSE(zd.hasError()) << "Decompression error. r=" << zd.getStatus();
+  ASSERT_NE(out, nullptr);
+  EXPECT_TRUE(zd.finished());
+  EXPECT_EQ(out->to<std::string>(), original->to<std::string>());
+}
+
+TEST_F(ZlibTests, DecompressChainWithTrailingEmptyIOBufAfterStreamEnd) {
+  auto original = makeBuf(2048);
+  auto compressed = compressBuf(CompressionType::GZIP, original);
+  ASSERT_NE(compressed, nullptr);
+  compressed->appendToChain(IOBuf::create(0));
+
+  proxygen::decompression::ZlibStreamDecompressor zd(CompressionType::GZIP);
+  auto out = zd.decompress(compressed.get());
+  ASSERT_FALSE(zd.hasError()) << "Decompression error. r=" << zd.getStatus();
+  ASSERT_NE(out, nullptr);
+  EXPECT_TRUE(zd.finished());
+  EXPECT_EQ(out->to<std::string>(), original->to<std::string>());
+
+  // Non-empty trailing bytes after stream end still fail.
+  auto withTrailingData = compressBuf(CompressionType::GZIP, original);
+  withTrailingData->appendToChain(IOBuf::create(0));
+  withTrailingData->appendToChain(IOBuf::copyBuffer("extra"));
+  proxygen::decompression::ZlibStreamDecompressor zdTrailing(
+      CompressionType::GZIP);
+  auto outTrailing = zdTrailing.decompress(withTrailingData.get());
+  EXPECT_TRUE(zdTrailing.hasError());
+  EXPECT_EQ(outTrailing, nullptr);
+}
+
+TEST_F(ZlibTests, DecompressChainOfOnlyEmptyIOBufs) {
+  auto emptyChain = IOBuf::create(0);
+  emptyChain->appendToChain(IOBuf::create(0));
+
+  proxygen::decompression::ZlibStreamDecompressor zd(CompressionType::GZIP);
+  auto out = zd.decompress(emptyChain.get());
+  ASSERT_FALSE(zd.hasError()) << "Decompression error. r=" << zd.getStatus();
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out->computeChainDataLength(), 0);
+}
