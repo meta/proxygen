@@ -103,7 +103,7 @@ void HTTPStreamSource::datagram(std::unique_ptr<folly::IOBuf> datagram) {
   }
   auto length = datagram->computeChainDataLength();
   if (bufferedDatagramSize_ + length > kMaxBufferedDatagramSize) {
-    XLOG(DBG2) << "Dropping datagram length=" << length
+    XLOG(DBG3) << "Dropping datagram length=" << length
                << " bufferedDatagramSize_=" << bufferedDatagramSize_;
     return;
   }
