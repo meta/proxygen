@@ -202,7 +202,7 @@ class HTTPerfStats {
     for (const auto& item : results) {
       printf("  %-21s: %7ld msec\n", item.first.c_str(), item.second);
     }
-    printf("  %-21s: %9ld ms\n", "Run time", durationMs.count());
+    printf("  %-21s: %9ld ms\n", "Run time", long(durationMs.count()));
   }
 
   void printStatsInJson(const std::string& testname,
