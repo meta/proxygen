@@ -104,6 +104,20 @@ if(_glog_defs)
   add_compile_definitions(${_glog_defs})
 endif()
 
+# Logging backend for proxygen/lib/utils/LogShim.h. Interpolated into
+# proxygen-config.h.in as `#define PRX_LOGGING_<BACKEND> 1`.
+set(PROXYGEN_LOGGING_BACKEND "GLOG" CACHE STRING
+  "Logging backend. Valid choices: GLOG, XLOG, DISABLED")
+set_property(CACHE PROXYGEN_LOGGING_BACKEND PROPERTY STRINGS GLOG XLOG DISABLED)
+if(NOT PROXYGEN_LOGGING_BACKEND MATCHES "^(GLOG|XLOG|DISABLED)$")
+  message(FATAL_ERROR
+    "PROXYGEN_LOGGING_BACKEND must be one of: GLOG, XLOG, DISABLED "
+    "(got '${PROXYGEN_LOGGING_BACKEND}')")
+endif()
+configure_file(
+  proxygen/lib/utils/proxygen-config.h.in
+  ${PROXYGEN_GENERATED_ROOT}/proxygen/proxygen-config.h)
+
 list(APPEND
     _PROXYGEN_COMMON_COMPILE_OPTIONS
     -Wall
@@ -173,6 +187,16 @@ set(PROXYGEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/proxygen)
 
 add_subdirectory(proxygen)
 
+# generate_cmake.py can't evaluate the per-backend deps of the log shim, so
+# link the selected backend's library here.
+if(PROXYGEN_LOGGING_BACKEND STREQUAL "GLOG")
+  target_link_libraries(proxygen_utils_log_shim INTERFACE Folly::folly_glog)
+elseif(PROXYGEN_LOGGING_BACKEND STREQUAL "XLOG")
+  target_link_libraries(proxygen_utils_log_shim INTERFACE
+    Folly::folly_logging_log_level Folly::folly_logging_logging
+    Folly::folly_range Folly::folly_string)
+endif()
+
 # Resolve deferred dependencies for granular libraries
 # (monolithic proxygen target is manually maintained in proxygen/lib/CMakeLists.txt)
 proxygen_resolve_deferred_dependencies()
@@ -184,6 +208,9 @@ endif()
 if (NOT DEFINED INCLUDE_INSTALL_DIR)
     set(INCLUDE_INSTALL_DIR "include")
 endif()
+
+install(FILES ${PROXYGEN_GENERATED_ROOT}/proxygen/proxygen-config.h
+  DESTINATION ${INCLUDE_INSTALL_DIR}/proxygen/)
 
 if (NOT DEFINED CMAKE_INSTALL_DIR)
     set(CMAKE_INSTALL_DIR "${LIB_INSTALL_DIR}/cmake/proxygen/")
