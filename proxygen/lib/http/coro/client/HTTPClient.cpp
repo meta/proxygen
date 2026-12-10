@@ -230,6 +230,30 @@ folly::coro::Task<CoroSessionHandle> HTTPClient::getHTTPSession(
     std::string clientCertPath,
     std::string clientKeyPath,
     folly::Optional<std::string> serverAddress) {
+  co_return co_await co_nothrow(
+      getHTTPSessionWithParams(evb,
+                               std::move(host),
+                               port,
+                               isSecure,
+                               useQuic,
+                               connectTimeout,
+                               getSessionParams(readTimeout),
+                               std::move(clientCertPath),
+                               std::move(clientKeyPath),
+                               std::move(serverAddress)));
+}
+
+folly::coro::Task<CoroSessionHandle> HTTPClient::getHTTPSessionWithParams(
+    folly::EventBase* evb,
+    std::string host,
+    uint16_t port,
+    bool isSecure,
+    bool useQuic,
+    std::chrono::milliseconds connectTimeout,
+    HTTPCoroConnector::SessionParams sessParams,
+    std::string clientCertPath,
+    std::string clientKeyPath,
+    folly::Optional<std::string> serverAddress) {
   folly::SocketAddress serverAddr;
   folly::Optional<folly::SocketAddress> fallbackAddress;
 
@@ -257,7 +281,6 @@ folly::coro::Task<CoroSessionHandle> HTTPClient::getHTTPSession(
                                            : SecureTransportImpl::NONE),
                     host,
                     tlsParams);
-  auto sessParams = getSessionParams(readTimeout);
   if (useQuic) {
     co_return co_await co_nothrow(HTTPCoroConnector::connect(
         evb, serverAddr, connectTimeout, qconnParams, sessParams));

@@ -34,6 +34,9 @@
 #include <folly/ssl/OpenSSLPtrTypes.h>
 #include <folly/testing/TestUtil.h>
 #include <optional>
+#include <proxygen/lib/http/codec/HTTP2Codec.h>
+#include <proxygen/lib/http/codec/HTTPCodecFactory.h>
+#include <proxygen/lib/http/codec/HTTPCodecFilter.h>
 #include <quic/api/test/Mocks.h>
 #include <quic/state/test/Mocks.h>
 #include <variant>
@@ -902,6 +905,127 @@ CO_TEST_P_X(HTTPClientTests, PostCancel) {
                                              seconds(1))));
   co_await folly::coro::co_reschedule_on_current_executor;
   co_await scope.cancelAndJoinAsync();
+}
+
+class ReceiveWindowCodecFactory : public HTTPCodecFactory {
+ public:
+  std::unique_ptr<HTTPCodec> getCodec(const std::string& nextProtocol,
+                                      TransportDirection direction,
+                                      bool /*isTLS*/) override {
+    EXPECT_EQ(nextProtocol, "h2");
+    return std::make_unique<ReceiveWindowCodec>(direction, *this);
+  }
+
+  std::atomic<SettingsValue> streamWindow{0};
+  std::atomic<uint32_t> connectionWindow{65535};
+
+ private:
+  class ReceiveWindowFilter : public PassThroughHTTPCodecFilter {
+   public:
+    explicit ReceiveWindowFilter(ReceiveWindowCodecFactory& factory)
+        : factory_(factory) {
+    }
+
+    void setNextCallback(HTTPCodec::Callback* callback) {
+      callback_ = callback;
+    }
+
+    void onSettings(const SettingsList& settings) override {
+      for (const auto& setting : settings) {
+        if (setting.id == SettingsId::INITIAL_WINDOW_SIZE) {
+          factory_.streamWindow = setting.value;
+        }
+      }
+      PassThroughHTTPCodecFilter::onSettings(settings);
+    }
+
+    void onWindowUpdate(StreamID stream, uint32_t amount) override {
+      if (stream == 0) {
+        factory_.connectionWindow += amount;
+      }
+      PassThroughHTTPCodecFilter::onWindowUpdate(stream, amount);
+    }
+
+   private:
+    ReceiveWindowCodecFactory& factory_;
+  };
+
+  class ReceiveWindowCodec : public HTTP2Codec {
+   public:
+    ReceiveWindowCodec(TransportDirection direction,
+                       ReceiveWindowCodecFactory& factory)
+        : HTTP2Codec(direction), filter_(factory) {
+    }
+
+    void setCallback(HTTPCodec::Callback* callback) override {
+      filter_.setNextCallback(callback);
+      HTTP2Codec::setCallback(callback ? &filter_ : nullptr);
+    }
+
+   private:
+    ReceiveWindowFilter filter_;
+  };
+};
+
+using HTTPClientH2Tests = HTTPClientTests;
+
+CO_TEST_P_X(HTTPClientH2Tests, GetHTTPSessionReceiveWindows) {
+  for (const bool customize : {false, true}) {
+    auto factory = std::make_shared<ReceiveWindowCodecFactory>();
+    auto config = getServerConfig("127.0.0.1", 0, GetParam());
+    config.codecFactory = factory;
+    auto server = ScopedHTTPServer::start(std::move(config), testHandler_);
+    URL url(getURL(*server->address(), "/"));
+    auto params = HTTPClient::getSessionParams(seconds(1));
+    const uint32_t streamWindow = customize ? 2 * 1024 * 1024 : 1024 * 1024;
+    const uint32_t connectionWindow =
+        customize ? 4 * 1024 * 1024 : 10 * 1024 * 1024;
+    if (customize) {
+      for (auto& setting : params.settings) {
+        if (setting.id == SettingsId::INITIAL_WINDOW_SIZE) {
+          setting.value = streamWindow;
+        }
+      }
+      params.connFlowControl = connectionWindow;
+    }
+
+    auto session = co_await (
+        customize ? HTTPClient::getHTTPSessionWithParams(&evb_,
+                                                         url.getHost(),
+                                                         url.getPort(),
+                                                         true,
+                                                         false,
+                                                         seconds(1),
+                                                         std::move(params))
+                  : HTTPClient::getHTTPSession(&evb_,
+                                               url.getHost(),
+                                               url.getPort(),
+                                               true,
+                                               false,
+                                               seconds(1),
+                                               seconds(1)));
+    auto response = co_await HTTPClient::get(session, url);
+    EXPECT_EQ(response.headers->getStatusCode(), 200);
+    EXPECT_EQ(factory->streamWindow.load(), streamWindow);
+    // No response body or consumed data: this is the peer's stream-0 credit.
+    EXPECT_EQ(factory->connectionWindow.load(), connectionWindow);
+    session->initiateDrain();
+  }
+}
+
+CO_TEST_P_X(HTTPClientTests, GetHTTPSessionEmptyReadTimeout) {
+  URL url(getURL("/"));
+  auto session = co_await HTTPClient::getHTTPSession(&evb_,
+                                                     url.getHost(),
+                                                     url.getPort(),
+                                                     url.isSecure(),
+                                                     useQuic(),
+                                                     seconds(1),
+                                                     {});
+  auto response = co_await HTTPClient::get(session, url);
+  EXPECT_EQ(response.headers->getStatusCode(), 200);
+  EXPECT_EQ(response.body.chainLength(), 0);
+  session->initiateDrain();
 }
 
 CO_TEST_P_X(HTTPClientTests, Connect) {
@@ -2383,6 +2507,11 @@ INSTANTIATE_TEST_SUITE_P(HTTPClientTests,
                                 TransportType::TLS,
                                 TransportType::TLS_FIZZ,
                                 TransportType::QUIC),
+                         transportTypeToTestName);
+
+INSTANTIATE_TEST_SUITE_P(HTTPClientH2Tests,
+                         HTTPClientH2Tests,
+                         Values(TransportType::TLS, TransportType::TLS_FIZZ),
                          transportTypeToTestName);
 
 INSTANTIATE_TEST_SUITE_P(HTTPClientTLSTests,

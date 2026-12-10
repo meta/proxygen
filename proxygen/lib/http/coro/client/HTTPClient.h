@@ -245,6 +245,27 @@ class HTTPClient {
       folly::Optional<std::string> serverAddress = folly::none);
 
   /**
+   * Get an HTTPCoroSession with explicit session parameters, including read
+   * timeouts. Start from `getSessionParams(readTimeout)` to retain defaults
+   * for parameters that are not customized.
+   *
+   * SETTINGS_INITIAL_WINDOW_SIZE applies to HTTP/2, not QUIC streams.
+   * On QUIC, connFlowControl sets the runtime connection receive-window target.
+   * Initial QUIC connection and stream credit come from transport settings.
+   */
+  static folly::coro::Task<CoroSessionHandle> getHTTPSessionWithParams(
+      folly::EventBase* evb,
+      std::string host,
+      uint16_t port,
+      bool isSecure,
+      bool useQuic,
+      std::chrono::milliseconds connectTimeout,
+      HTTPCoroConnector::SessionParams sessionParams,
+      std::string clientCertPath = "",
+      std::string clientKeyPath = "",
+      folly::Optional<std::string> serverAddress = folly::none);
+
+  /**
    * Returns an HTTPCoroSession that is using an HTTP CONNECT stream on
    * proxySession as its transport.
    * The parameters refer to the destination (host, port,
