@@ -14,6 +14,12 @@
 #include <folly/Random.h>
 #include <folly/io/Cursor.h>
 #include <folly/io/async/EventBase.h>
+#include <folly/logging/LogCategory.h>
+#include <folly/logging/LogHandler.h>
+#include <folly/logging/LogHandlerConfig.h>
+#include <folly/logging/LogMessage.h>
+#include <folly/logging/LoggerDB.h>
+#include <glog/logging.h>
 
 using namespace folly::io;
 using namespace std;
@@ -285,23 +291,69 @@ void fakeMockCodec(MockHTTPCodec& codec) {
       }));
 }
 
-CapturingLogSink::CapturingLogSink() {
-  google::AddLogSink(this);
+class CapturingLogSink::GlogHook : public google::LogSink {
+ public:
+  explicit GlogHook(std::vector<std::string>& messages) : messages_(messages) {
+    google::AddLogSink(this);
+  }
+  ~GlogHook() override {
+    google::RemoveLogSink(this);
+  }
+
+  void send(google::LogSeverity /*severity*/,
+            const char* /*fullFilename*/,
+            const char* /*baseFilename*/,
+            int /*line*/,
+            const struct ::tm* /*tmTime*/,
+            const char* message,
+            size_t messageLen) override {
+    messages_.emplace_back(message, messageLen);
+  }
+
+ private:
+  std::vector<std::string>& messages_;
+};
+
+class CapturingLogSink::XlogHook {
+ public:
+  explicit XlogHook(std::vector<std::string>& messages)
+      : root_(folly::LoggerDB::get().getCategory("")),
+        savedHandlers_(root_->getHandlers()) {
+    root_->addHandler(std::make_shared<Handler>(messages));
+  }
+  ~XlogHook() {
+    root_->replaceHandlers(savedHandlers_);
+  }
+
+ private:
+  class Handler : public folly::LogHandler {
+   public:
+    explicit Handler(std::vector<std::string>& messages) : messages_(messages) {
+    }
+    void handleMessage(const folly::LogMessage& message,
+                       const folly::LogCategory* /*handlerCategory*/) override {
+      messages_.push_back(message.getMessage());
+    }
+    void flush() override {
+    }
+    [[nodiscard]] folly::LogHandlerConfig getConfig() const override {
+      return folly::LogHandlerConfig("capturing");
+    }
+
+   private:
+    std::vector<std::string>& messages_;
+  };
+
+  folly::LogCategory* root_;
+  std::vector<std::shared_ptr<folly::LogHandler>> savedHandlers_;
+};
+
+CapturingLogSink::CapturingLogSink()
+    : glogHook_(std::make_unique<GlogHook>(messages)),
+      xlogHook_(std::make_unique<XlogHook>(messages)) {
 }
 
-CapturingLogSink::~CapturingLogSink() {
-  google::RemoveLogSink(this);
-}
-
-void CapturingLogSink::send(google::LogSeverity /*severity*/,
-                            const char* /*fullFilename*/,
-                            const char* /*baseFilename*/,
-                            int /*line*/,
-                            const struct ::tm* /*tmTime*/,
-                            const char* message,
-                            size_t messageLen) {
-  messages.emplace_back(message, messageLen);
-}
+CapturingLogSink::~CapturingLogSink() = default;
 
 void WtCapsuleCodecCallback::onResetStream(
     WTResetStreamCapsule capsule) noexcept {

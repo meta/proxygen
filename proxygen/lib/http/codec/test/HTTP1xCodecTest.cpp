@@ -383,8 +383,10 @@ TEST(HTTP1xCodecTest, TestInvalidURLLogOmitsQuery) {
   codec.onIngress(*buffer);
 
   EXPECT_EQ(callbacks.streamErrors, 1);
-  EXPECT_THAT(logs.messages, Contains(HasSubstr("Invalid URL: /v1/noise")));
-  EXPECT_THAT(logs.messages, Each(Not(HasSubstr("TEST_ONLY"))));
+  if (CapturingLogSink::kCapturesLogs) {
+    EXPECT_THAT(logs.messages, Contains(HasSubstr("Invalid URL: /v1/noise")));
+    EXPECT_THAT(logs.messages, Each(Not(HasSubstr("TEST_ONLY"))));
+  }
 }
 
 TEST(HTTP1xCodecTest, TestUnderscoreAllowedInHost) {

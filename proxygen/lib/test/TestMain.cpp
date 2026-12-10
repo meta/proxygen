@@ -6,16 +6,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Use this main function in gtest unit tests to enable glog
-#include <folly/portability/GFlags.h>
+// Use this main function in gtest unit tests to initialize logging.
+#include <folly/init/Init.h>
 #include <folly/portability/GTest.h>
-#include <glog/logging.h>
+#include <proxygen/lib/utils/LogShim.h>
 
 int main(int argc, char* argv[]) {
   testing::InitGoogleTest(&argc, argv);
-  gflags::ParseCommandLineFlags(&argc, &argv, true);
-  google::InitGoogleLogging(argv[0]);
-  google::InstallFailureSignalHandler();
-  LOG(INFO) << "Running tests from TestMain.cpp";
+  const folly::Init init(&argc, &argv);
+  PRX_LOG(INFO) << "Running tests from TestMain.cpp";
   return RUN_ALL_TESTS();
 }

@@ -14,6 +14,7 @@
 #include <glog/logging.h>
 #include <proxygen/lib/http/codec/test/MockHTTPCodec.h>
 #include <proxygen/lib/http/codec/webtransport/WebTransportCapsuleCodec.h>
+#include <proxygen/lib/utils/LogShim.h>
 #include <proxygen/lib/utils/TestUtils.h>
 
 namespace proxygen {
@@ -445,23 +446,29 @@ makeResponse(uint16_t statusCode, size_t len);
 // Takes a MockHTTPCodec and fakes out its interface
 void fakeMockCodec(MockHTTPCodec& codec);
 
-// Collects the text of every glog message logged while it is alive.
-class CapturingLogSink : public google::LogSink {
+// Collects the text of every message logged while it is alive, whether it was
+// emitted through glog or folly logging.
+class CapturingLogSink {
  public:
+#ifdef PRX_LOGGING_DISABLED
+  // PRX_* log statements compile away, so there is nothing to capture.
+  static constexpr bool kCapturesLogs = false;
+#else
+  static constexpr bool kCapturesLogs = true;
+#endif
+
   CapturingLogSink();
-  ~CapturingLogSink() override;
+  ~CapturingLogSink();
   CapturingLogSink(const CapturingLogSink&) = delete;
   CapturingLogSink& operator=(const CapturingLogSink&) = delete;
 
-  void send(google::LogSeverity severity,
-            const char* fullFilename,
-            const char* baseFilename,
-            int line,
-            const struct ::tm* tmTime,
-            const char* message,
-            size_t messageLen) override;
-
   std::vector<std::string> messages;
+
+ private:
+  class GlogHook;
+  class XlogHook;
+  std::unique_ptr<GlogHook> glogHook_;
+  std::unique_ptr<XlogHook> xlogHook_;
 };
 
 // webtransport helpers

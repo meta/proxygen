@@ -349,8 +349,10 @@ TEST_F(HTTP2CodecTest, BadPathOmitsQueryFromErrors) {
   EXPECT_THAT(callbacks_.lastParseError->what(),
               HasSubstr("Invalid url: /v1/noise"));
   EXPECT_THAT(callbacks_.lastParseError->what(), Not(HasSubstr("TEST_ONLY")));
-  EXPECT_THAT(logs.messages, Contains(HasSubstr("Invalid url: /v1/noise")));
-  EXPECT_THAT(logs.messages, Each(Not(HasSubstr("TEST_ONLY"))));
+  if (CapturingLogSink::kCapturesLogs) {
+    EXPECT_THAT(logs.messages, Contains(HasSubstr("Invalid url: /v1/noise")));
+    EXPECT_THAT(logs.messages, Each(Not(HasSubstr("TEST_ONLY"))));
+  }
 }
 
 TEST_F(HTTP2CodecTest, HostAuthority) {

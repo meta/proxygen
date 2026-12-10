@@ -28,7 +28,7 @@ target_include_directories(
     ${LIBGMOCK_INCLUDE_DIR}
     ${LIBGTEST_INCLUDE_DIR}
 )
-target_link_libraries(testmain PUBLIC Folly::folly)
+target_link_libraries(testmain PUBLIC Folly::folly proxygen_utils_log_shim)
 target_compile_options(
     testmain PRIVATE
     ${_PROXYGEN_COMMON_COMPILE_OPTIONS}
