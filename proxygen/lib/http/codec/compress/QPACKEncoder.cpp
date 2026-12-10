@@ -182,7 +182,7 @@ size_t QPACKEncoder::encodeHeaderQ(HPACKHeaderName name,
   }
 
   // Encoding a dynamic index reference
-  DCHECK_NE(index, 0);
+  DCHECK_NE(index, 0u);
   trackReference(index, requiredInsertCount);
   if (index > baseIndex) {
     streamBuffer_.encodeInteger(index - baseIndex - 1, HPACK::Q_INDEXED_POST);
@@ -275,7 +275,7 @@ size_t QPACKEncoder::encodeStreamLiteralQ(const HPACKHeaderName& name,
 
 void QPACKEncoder::trackReference(uint32_t absoluteIndex,
                                   uint32_t& requiredInsertCount) {
-  CHECK_NE(absoluteIndex, 0);
+  CHECK_NE(absoluteIndex, 0u);
   if (absoluteIndex > requiredInsertCount) {
     requiredInsertCount = absoluteIndex;
     curOutstanding_.maxInUseIndex = requiredInsertCount;
@@ -293,7 +293,7 @@ void QPACKEncoder::trackReference(uint32_t absoluteIndex,
 }
 
 void QPACKEncoder::encodeDuplicate(uint32_t index) {
-  DCHECK_GT(index, 0);
+  DCHECK_GT(index, 0u);
   maxEncoderStreamBytes_ -=
       controlBuffer_.encodeInteger(index - 1, HPACK::Q_DUPLICATE);
 }

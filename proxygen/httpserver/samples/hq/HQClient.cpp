@@ -211,7 +211,7 @@ void HQClient::connectSuccess() {
   }
   uint64_t numOpenableStreams =
       quicClient_->getNumOpenableBidirectionalStreams();
-  CHECK_GT(numOpenableStreams, 0);
+  CHECK_GT(numOpenableStreams, 0u);
   httpPaths_.insert(
       httpPaths_.end(), params_.httpPaths.begin(), params_.httpPaths.end());
   for (auto const& s : params_.requestGaps) {

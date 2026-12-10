@@ -393,7 +393,7 @@ class RandBytesGenHandler : public BaseSampleHandler {
     auto path = msg->getPathAsStringPiece();
     VLOG(10) << "RandBytesGenHandler::onHeadersComplete";
     VLOG(1) << "Request path: " << path;
-    CHECK_GE(path.size(), 1);
+    CHECK_GE(path.size(), 1u);
     try {
       respBodyLen_ = folly::to<uint64_t>(path.subpiece(1));
     } catch (const folly::ConversionError&) {

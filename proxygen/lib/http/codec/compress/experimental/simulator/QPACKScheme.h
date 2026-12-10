@@ -29,7 +29,7 @@ class QPACKScheme : public CompressionScheme {
   }
 
   ~QPACKScheme() override {
-    CHECK_EQ(server_.getQueuedBytes(), 0);
+    CHECK_EQ(server_.getQueuedBytes(), 0u);
   }
 
   struct QPACKAck : public CompressionScheme::Ack {

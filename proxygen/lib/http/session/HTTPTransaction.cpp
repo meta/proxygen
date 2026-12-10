@@ -1227,7 +1227,7 @@ size_t HTTPTransaction::sendDeferredBody(uint32_t maxEgress) {
         chunkFramingBytes += transport_.sendChunkTerminator(this);
         chunkHeaders_.pop_front();
       } else {
-        DCHECK_EQ(canSend, 0);
+        DCHECK_EQ(canSend, 0u);
       }
       nbytes += chunkFramingBytes;
       // A failed body write is not reported, as in the unchunked branch.
@@ -1383,7 +1383,7 @@ HTTPTransaction::sendBodyNow(std::unique_ptr<folly::IOBuf> body,
                              bool sendEom) {
   constexpr std::string_view kNoneStr = "None";
   DCHECK(body);
-  DCHECK_GT(bodyLen, 0);
+  DCHECK_GT(bodyLen, 0u);
   size_t nbytes = 0;
   if (useFlowControl_) {
     // Because of how sendBodyNow is embedded in HTTPTransaction code flow,
@@ -1398,7 +1398,7 @@ HTTPTransaction::sendBodyNow(std::unique_ptr<folly::IOBuf> body,
                         sendWindow_.getSize(), " / ", sendWindow_.getCapacity())
                   : kNoneStr)
           << " trailers=" << ((trailers_) ? "yes" : "no") << " " << *this;
-  DCHECK_LT(bodyLen, std::numeric_limits<int64_t>::max());
+  DCHECK_LT(bodyLen, static_cast<size_t>(std::numeric_limits<int64_t>::max()));
   transport_.notifyEgressBodyBuffered(-static_cast<int64_t>(bodyLen));
   const bool sendDataFin = sendEom && !trailers_;
   if (sendDataFin) {

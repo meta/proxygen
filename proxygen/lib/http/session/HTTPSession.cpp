@@ -601,7 +601,7 @@ void HTTPSession::onMessageBegin(HTTPCodec::StreamID streamID,
 
     // There must be at least two transactions (we just checked). The previous
     // txns haven't completed yet. Pause reads until they complete
-    DCHECK_GE(transactions_.size(), 2);
+    DCHECK_GE(transactions_.size(), 2u);
     std::map<HTTPCodec::StreamID, HTTPTransaction*> sortedTxns;
     for (auto& x_2 : transactions_) {
       sortedTxns.emplace(x_2.first, &x_2.second);
@@ -611,7 +611,7 @@ void HTTPSession::onMessageBegin(HTTPCodec::StreamID streamID,
       it->second->pauseIngress();
     }
     sortedTxns.rbegin()->second->pauseIngress();
-    DCHECK_EQ(liveTransactions_, 0);
+    DCHECK_EQ(liveTransactions_, 0u);
     DCHECK(readsPaused());
   }
 }
@@ -1085,7 +1085,7 @@ size_t HTTPSession::sendSettings() {
 void HTTPSession::pauseIngress(HTTPTransaction* txn) noexcept {
   VLOG(4) << *this << " pausing streamID=" << txn->getID()
           << ", liveTransactions_ was " << liveTransactions_;
-  CHECK_GT(liveTransactions_, 0);
+  CHECK_GT(liveTransactions_, 0u);
   --liveTransactions_;
 
   if (liveTransactions_ == 0) {
@@ -1430,12 +1430,12 @@ void HTTPSession::decrementTransactionCount(HTTPTransaction* txn,
                                             bool egressEOM) {
   if (isUpstream()) {
     if (ingressEOM && txn->testAndClearIsCountedTowardsStreamLimit()) {
-      DCHECK_NE(outgoingStreams_, 0);
+      DCHECK_NE(outgoingStreams_, 0u);
       outgoingStreams_--;
     }
   } else {
     if (egressEOM && txn->testAndClearIsCountedTowardsStreamLimit()) {
-      DCHECK_NE(incomingStreams_, 0);
+      DCHECK_NE(incomingStreams_, 0u);
       incomingStreams_--;
     }
   }
@@ -1485,7 +1485,7 @@ void HTTPSession::detach(HTTPTransaction* txn) noexcept {
 
   VLOG(4) << *this << " removing streamID=" << streamID
           << ", liveTransactions was " << liveTransactions_;
-  CHECK_GT(liveTransactions_, 0);
+  CHECK_GT(liveTransactions_, 0u);
   liveTransactions_--;
 
   auto oldStreamCount = getPipelineStreamCount();

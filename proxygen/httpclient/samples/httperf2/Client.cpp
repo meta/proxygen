@@ -87,7 +87,7 @@ Client::Client(EventBase* eventBase,
       connector_(this, transactionTimeouts),
       serverName_(serverName),
       plaintextProto_(plaintextProto) {
-  CHECK_GT(requests_, 0);
+  CHECK_GT(requests_, 0u);
   connector_.setPlaintextProtocol(plaintextProto);
 }
 
@@ -426,7 +426,7 @@ void Client::TransactionHandler::detachTransaction() noexcept {
   DCHECK(!waitingForResponse_);
   DCHECK(!inMessage_);
   if (!parent_->inDestructor_) {
-    DCHECK_GT(parent_->outstandingTransactions_, 0);
+    DCHECK_GT(parent_->outstandingTransactions_, 0u);
     parent_->outstandingTransactions_--;
     VLOG(3) << __func__ << " requestsSent=" << parent_->requestsSent_
             << " requests=" << parent_->requests_

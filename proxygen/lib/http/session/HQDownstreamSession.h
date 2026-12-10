@@ -81,7 +81,7 @@ class HQDownstreamSession : public HQSession {
 
  protected:
   ~HQDownstreamSession() override {
-    CHECK_EQ(getNumStreams(), 0);
+    CHECK_EQ(getNumStreams(), 0u);
   }
 
   void dispatchPushStream(quic::StreamId /* pushStreamId */,

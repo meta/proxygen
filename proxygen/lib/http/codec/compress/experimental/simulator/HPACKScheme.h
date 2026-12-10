@@ -31,7 +31,7 @@ class HPACKScheme : public CompressionScheme {
   }
 
   ~HPACKScheme() override {
-    CHECK_EQ(serverQueue_.getQueuedBytes(), 0);
+    CHECK_EQ(serverQueue_.getQueuedBytes(), 0u);
   }
 
   // HPACK has no ACKs

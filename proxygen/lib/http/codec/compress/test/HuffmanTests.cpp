@@ -178,7 +178,7 @@ TEST_F(HuffmanTests, FitInBuffer) {
   appender.append(appender.length() - 1);
   literal = "g";
   tree_.encode(literal, appender);
-  CHECK_EQ(appender.length(), 0);
+  CHECK_EQ(appender.length(), 0u);
 }
 
 /*

@@ -13,7 +13,7 @@
 namespace proxygen {
 
 HQUpstreamSession::~HQUpstreamSession() {
-  CHECK_EQ(getNumStreams(), 0);
+  CHECK_EQ(getNumStreams(), 0u);
 }
 
 void HQUpstreamSession::startNow() {
@@ -143,7 +143,7 @@ void HQUpstreamSession::attachThreadLocals(
 void HQUpstreamSession::detachThreadLocals(bool) {
   VLOG(4) << __func__ << " sess=" << *this;
   // TODO: deal with control streams in h2q
-  CHECK_EQ(getNumOutgoingStreams(), 0);
+  CHECK_EQ(getNumOutgoingStreams(), 0u);
   cancelLoopCallback();
   cancelSlowConsumerTimer();
 

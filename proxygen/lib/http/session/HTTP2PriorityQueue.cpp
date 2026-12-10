@@ -236,7 +236,7 @@ void HTTP2PriorityQueue::Node::removeFromTree() {
     double r = double(weight_) / totalChildWeight_;
     for (auto& child : children_) {
       uint64_t newWeight = std::max(uint64_t(child->weight_ * r), uint64_t(1));
-      CHECK_LE(newWeight, 256);
+      CHECK_LE(newWeight, 256u);
       child->updateWeight(uint8_t(newWeight) - 1);
     }
   }
@@ -354,7 +354,7 @@ void HTTP2PriorityQueue::Node::dropPriorityNodes() {
 void HTTP2PriorityQueue::Node::convertVirtualNode(HTTPTransaction* txn) {
   CHECK(!txn_);
   CHECK(!isPermanent_);
-  CHECK_GT(queue_.numVirtualNodes_, 0);
+  CHECK_GT(queue_.numVirtualNodes_, 0u);
   queue_.numVirtualNodes_--;
   txn_ = txn;
   cancelTimeout();
@@ -599,7 +599,7 @@ void HTTP2PriorityQueue::signalPendingEgress(Handle handle) {
 }
 
 void HTTP2PriorityQueue::clearPendingEgress(Handle handle) {
-  CHECK_GT(activeCount_, 0);
+  CHECK_GT(activeCount_, 0u);
   // clear does a CHECK on handle->isEnqueued()
   nodeFromBaseNode(handle)->clearPendingEgress();
   activeCount_--;

@@ -225,7 +225,7 @@ class WeakRefCountedPtr {
       if (state_->ptr) {
         state_->ptr->onWeakRefCountedPtrCreate();
       }
-      CHECK_GE(state_->count, 1); // sanity if state_->count is ever unsigned
+      CHECK_GE(state_->count, 1u); // sanity if state_->count is ever unsigned
     }
   }
 
@@ -239,7 +239,7 @@ class WeakRefCountedPtr {
     if (!state_) {
       return;
     }
-    CHECK_GE(state_->count, 1);
+    CHECK_GE(state_->count, 1u);
     state_->count--;
     if (state_->ptr) {
       state_->ptr->onWeakRefCountedPtrDestroy();

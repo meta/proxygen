@@ -406,7 +406,7 @@ void ClientRunner::run() {
   }
   eventBase_.loop();
 
-  CHECK_EQ(clientsOutstanding_, 0);
+  CHECK_EQ(clientsOutstanding_, 0u);
   parentStats_.merge(stats_);
 }
 
@@ -417,7 +417,7 @@ void ClientRunner::timeoutExpired() noexcept {
 }
 
 void ClientRunner::startClient() {
-  CHECK_GT(remainingClients_, 0);
+  CHECK_GT(remainingClients_, 0u);
   Client* client = nullptr;
   client = new Client(&eventBase_,
                       transactionTimeouts_,

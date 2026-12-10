@@ -81,7 +81,7 @@ TEST(AcceptorTest, Basic) {
 
   base.loopForever();
 
-  CHECK_EQ(acceptor.getNumConnections(), 1);
+  CHECK_EQ(acceptor.getNumConnections(), 1u);
 
   CHECK(acceptor.getState() == Acceptor::State::kRunning);
   acceptor.forceStop();

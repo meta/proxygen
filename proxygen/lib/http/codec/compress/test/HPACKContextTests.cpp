@@ -40,7 +40,7 @@ TEST_F(HPACKContextTests, GetIndex) {
   HPACKHeader method(":method", "POST");
 
   // this will get it from the static table
-  CHECK_EQ(context.getIndex(method).first, 3);
+  CHECK_EQ(context.getIndex(method).first, 3u);
 }
 
 TEST_F(HPACKContextTests, IsStatic) {
@@ -67,7 +67,7 @@ TEST_F(HPACKContextTests, StaticTable) {
   const HPACKHeader& last = table.getHeader(table.size());
 
   // there are 61 entries in the spec
-  CHECK_EQ(table.size(), 61);
+  CHECK_EQ(table.size(), 61u);
   CHECK_EQ(methodPost, HPACKHeader(":method", "POST"));
   CHECK_EQ(first.name.get(), ":authority");
   CHECK_EQ(last.name.get(), "www-authenticate");
@@ -291,8 +291,8 @@ TEST_F(HPACKContextTests, ExcludeHeadersLargerThanTable) {
   HPACKHeader header1(longer, "header");
   HPACKHeader header2("Short", "header");
 
-  CHECK_GT(header1.bytes(), 128);
-  CHECK_LT(header2.bytes(), 128);
+  CHECK_GT(header1.bytes(), 128u);
+  CHECK_LT(header2.bytes(), 128u);
 
   vector<HPACKHeader> headers;
   headers.push_back(std::move(header2));
@@ -300,8 +300,8 @@ TEST_F(HPACKContextTests, ExcludeHeadersLargerThanTable) {
 
   encoder.encode(headers);
 
-  CHECK_EQ(encoder.getIndex(headers[1]).first, 0);
-  CHECK_EQ(encoder.getIndex(headers[0]).first, 62);
+  CHECK_EQ(encoder.getIndex(headers[1]).first, 0u);
+  CHECK_EQ(encoder.getIndex(headers[0]).first, 62u);
 }
 
 TEST_F(HPACKContextTests, EncodeToWriteBuf) {

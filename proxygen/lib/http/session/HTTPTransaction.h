@@ -1469,7 +1469,7 @@ class HTTPTransaction
 
   void decrementPendingByteEvents() {
     DestructorGuard dg(this);
-    CHECK_GT(pendingByteEvents_, 0);
+    CHECK_GT(pendingByteEvents_, 0u);
     pendingByteEvents_--;
   }
 
