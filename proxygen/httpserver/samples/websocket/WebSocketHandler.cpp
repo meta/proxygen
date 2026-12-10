@@ -14,10 +14,8 @@ using namespace proxygen;
 
 namespace websockethandler {
 
-const std::string kWSKeyHeader = "Sec-WebSocket-Key";
 const std::string kWSProtocolHeader = "Sec-WebSocket-Protocol";
 const std::string kWSExtensionsHeader = "Sec-WebSocket-Extensions";
-const std::string kWSAcceptHeader = "Sec-WebSocket-Accept";
 const std::string kWSVersionHeader = "Sec-WebSocket-Version";
 
 const std::string kWSVersion = "13";
