@@ -8,9 +8,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <glog/logging.h>
 #include <limits>
 #include <tuple>
+#include <vector>
 
 namespace proxygen {
 

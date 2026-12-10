@@ -29,7 +29,7 @@ std::string paramsToTestName(const testing::TestParamInfo<TestParams> &info) {
     case CodecProtocol::HQ:
       return "h3";
     default:
-      XLOG(FATAL);
+      ADD_FAILURE() << "unknown protocol";
       return "";
   }
 }

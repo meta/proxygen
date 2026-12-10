@@ -8,9 +8,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <iosfwd>
 #include <map>
 #include <proxygen/lib/utils/StateMachine.h>
+#include <string>
 
 namespace proxygen {
 

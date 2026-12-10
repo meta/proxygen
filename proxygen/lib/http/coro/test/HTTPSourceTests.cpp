@@ -1139,7 +1139,7 @@ TEST(HTTPSourceReader, stop) {
             return HTTPSourceReader::Cancel; // Stop reading
           })
       .onBody([](BufQueue, bool) {
-        XLOG(FATAL) << "onBody called after stop";
+        ADD_FAILURE() << "onBody called after stop";
         return HTTPSourceReader::Continue;
       });
   co_withExecutor(&evb,
@@ -1165,11 +1165,11 @@ TEST(HTTPSourceReader, cancelHeaders) {
         co_return HTTPSourceReader::Continue;
       })
       .onBody([](BufQueue, bool) {
-        XLOG(FATAL) << "onBody called after cancel";
+        ADD_FAILURE() << "onBody called after cancel";
         return HTTPSourceReader::Continue;
       })
       .onError([](const HTTPSourceReader::ErrorContext&, const HTTPError&) {
-        XLOG(FATAL) << "onError called after cancel";
+        ADD_FAILURE() << "onError called after cancel";
         return HTTPSourceReader::Continue;
       });
   co_withExecutor(&evb,
@@ -1199,11 +1199,11 @@ TEST(HTTPSourceReader, cancelPreRead) {
       })
       .onHeaders(
           [](std::unique_ptr<HTTPMessage> headers, bool final, bool eom) {
-            XLOG(FATAL) << "onHeaders called after cancel";
+            ADD_FAILURE() << "onHeaders called after cancel";
             return HTTPSourceReader::Continue;
           })
       .onError([](const HTTPSourceReader::ErrorContext&, const HTTPError&) {
-        XLOG(FATAL) << "onError called after cancel";
+        ADD_FAILURE() << "onError called after cancel";
         return HTTPSourceReader::Continue;
       });
   co_withExecutor(&evb,
