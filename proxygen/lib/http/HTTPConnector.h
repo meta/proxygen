@@ -89,6 +89,11 @@ class HTTPConnector : protected folly::AsyncSocket::ConnectCallback {
   void setHTTPVersionOverride(bool enabled);
 
   /**
+   * Parse HTTP/1.x with llhttp (HTTP1xLlCodec) instead of HTTP1xCodec.
+   */
+  void setUseLlhttp(bool enabled);
+
+  /**
    * Begin the process of getting a plaintext connection to the server
    * specified by 'connectAddr'. This function immediately starts async
    * work and may invoke functions on Callback immediately.

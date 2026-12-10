@@ -62,6 +62,10 @@ void HTTPConnector::setHTTPVersionOverride(bool enabled) {
   httpCodecFactory_->getDefaultConfig().h1.forceHTTP1xCodecTo1_1 = enabled;
 }
 
+void HTTPConnector::setUseLlhttp(bool enabled) {
+  httpCodecFactory_->getDefaultConfig().h1.useLlhttp = enabled;
+}
+
 void HTTPConnector::connect(EventBase* eventBase,
                             const folly::SocketAddress& connectAddr,
                             std::chrono::milliseconds timeoutMs,
