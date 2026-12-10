@@ -94,7 +94,7 @@ CO_TEST_F_X(TransformFilterTest, PassthruFilter) {
   constexpr std::string_view kBodyStr = "hello!";
   // save ptr to verify same underlying msg
   auto* pMsg = msg.get();
-  auto body = folly::IOBuf::wrapBuffer(kBodyStr.begin(), kBodyStr.size());
+  auto body = folly::IOBuf::wrapBuffer(kBodyStr.data(), kBodyStr.size());
 
   // create response source, enqueue events
   HTTPStreamSource respSource(&evb_);
@@ -113,7 +113,7 @@ CO_TEST_F_X(TransformFilterTest, PassthruFilter) {
         return HTTPSourceReader::Continue;
       });
   reader.onBody([&kBodyStr](BufQueue body, bool /*eom*/) {
-    EXPECT_EQ((void*)CHECK_NOTNULL(body.front())->data(), kBodyStr.begin());
+    EXPECT_EQ((void*)CHECK_NOTNULL(body.front())->data(), kBodyStr.data());
     return HTTPSourceReader::Continue;
   });
 
