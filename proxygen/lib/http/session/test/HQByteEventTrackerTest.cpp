@@ -106,24 +106,22 @@ TEST_F(HQByteEventTrackerTest, FirstLastBodyByteSingleWrite) {
   const uint64_t firstBodyBytePacketNum = 42;
   const auto firstBodyByteTxTime = proxygen::SteadyClock::now();
 
-  // TX events reach TxnBytes observers with the packet the transport reports
-  // for the byte, if any.
+  // TX events reach TxnBytes observers once each, right after the transport
+  // callback, with the packet the transport reports for the byte, if any.
+  // Other TxnBytes events aren't checked here; an extra TX event matches no
+  // expectation, so it fails the test.
   auto observer = std::make_shared<NiceMock<MockHTTPTransactionObserver>>(
       MockHTTPTransactionObserver::EventSetBuilder()
           .enable(MockHTTPTransactionObserver::Events::TxnBytes)
           .build());
   txn_.addObserver(observer);
-  std::vector<std::pair<TxnBytesEvent::Type,
-                        folly::Optional<TxnBytesEvent::TxPacketInfo>>>
-      txEvents;
-  EXPECT_CALL(*observer, onBytesEvent(_, _))
-      .WillRepeatedly(
-          [&](HTTPTransactionObserverAccessor*, const TxnBytesEvent& event) {
-            if (event.type == TxnBytesEvent::Type::FIRST_BODY_BYTE_TX ||
-                event.type == TxnBytesEvent::Type::LAST_BODY_BYTE_TX) {
-              txEvents.emplace_back(event.type, event.maybeTxPacketInfo);
-            }
-          });
+  EXPECT_CALL(
+      *observer,
+      onBytesEvent(_,
+                   Field(&TxnBytesEvent::type,
+                         Not(AnyOf(TxnBytesEvent::Type::FIRST_BODY_BYTE_TX,
+                                   TxnBytesEvent::Type::LAST_BODY_BYTE_TX)))))
+      .Times(AnyNumber());
 
   InSequence s;
 
@@ -152,6 +150,17 @@ TEST_F(HQByteEventTrackerTest, FirstLastBodyByteSingleWrite) {
   EXPECT_CALL(transportCallback_,
               trackedByteEventTX(getByteEventMatcher(
                   ByteEvent::EventType::FIRST_BYTE, firstBodyByteOffset)));
+  EXPECT_CALL(*observer,
+              onBytesEvent(
+                  _,
+                  AllOf(Field(&TxnBytesEvent::type,
+                              TxnBytesEvent::Type::FIRST_BODY_BYTE_TX),
+                        Field(&TxnBytesEvent::maybeTxPacketInfo,
+                              testing::Optional(AllOf(
+                                  Field(&TxnBytesEvent::TxPacketInfo::packetNum,
+                                        firstBodyBytePacketNum),
+                                  Field(&TxnBytesEvent::TxPacketInfo::txTime,
+                                        firstBodyByteTxTime)))))));
   (*fbbTxCbHandler)
       ->onByteEvent(QuicByteEvent{.id = streamId_,
                                   .offset = firstBodyByteOffset,
@@ -170,6 +179,12 @@ TEST_F(HQByteEventTrackerTest, FirstLastBodyByteSingleWrite) {
   EXPECT_CALL(transportCallback_,
               trackedByteEventTX(getByteEventMatcher(
                   ByteEvent::EventType::LAST_BYTE, lastBodyByteOffset)));
+  EXPECT_CALL(*observer,
+              onBytesEvent(_,
+                           AllOf(Field(&TxnBytesEvent::type,
+                                       TxnBytesEvent::Type::LAST_BODY_BYTE_TX),
+                                 Field(&TxnBytesEvent::maybeTxPacketInfo,
+                                       Eq(folly::none)))));
   (*lbbTxCbHandler)
       ->onByteEvent(QuicByteEvent{.id = streamId_,
                                   .offset = lastBodyByteOffset,
@@ -184,13 +199,6 @@ TEST_F(HQByteEventTrackerTest, FirstLastBodyByteSingleWrite) {
                                   .type = QuicByteEventType::ACK});
 
   EXPECT_EQ(0, txn_.getNumPendingByteEvents());
-  ASSERT_EQ(txEvents.size(), 2);
-  EXPECT_EQ(txEvents[0].first, TxnBytesEvent::Type::FIRST_BODY_BYTE_TX);
-  ASSERT_TRUE(txEvents[0].second.has_value());
-  EXPECT_EQ(txEvents[0].second->packetNum, firstBodyBytePacketNum);
-  EXPECT_EQ(txEvents[0].second->txTime, firstBodyByteTxTime);
-  EXPECT_EQ(txEvents[1].first, TxnBytesEvent::Type::LAST_BODY_BYTE_TX);
-  EXPECT_FALSE(txEvents[1].second.has_value());
 }
 
 /**

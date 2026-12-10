@@ -82,11 +82,14 @@ class HTTPTransactionObserverInterface {
       LAST_BODY_BYTE_ACK,
       BODY_BYTES_GENERATED,
       HEADER_BYTES_GENERATED,
-      // When the transport first sent the bytes FIRST_BODY_BYTE_ACK and
+      // When the transport reports TX of the bytes FIRST_BODY_BYTE_ACK and
       // LAST_BODY_BYTE_ACK track. On HTTP/3 those are the first byte of the
       // first DATA frame, its header, and the stream's last byte or FIN, so
       // the packet may carry only that header or only the FIN, and
-      // LAST_BODY_BYTE_TX also fires for a response without a body.
+      // LAST_BODY_BYTE_TX also fires for a response without a body. On
+      // HTTP/1.1 and HTTP/2 they fire only when the session's byte event
+      // tracker reports TX, as one driven by kernel TX timestamps does, and
+      // carry no packet info.
       FIRST_BODY_BYTE_TX,
       LAST_BODY_BYTE_TX,
     };

@@ -1022,7 +1022,8 @@ class HTTPTransaction
   void onEgressBodyDeliveryCanceled(uint64_t bodyOffset);
 
   /**
-   * Invoked by the session when a tracked ByteEvent is transmitted by NIC.
+   * Invoked by the session when the transport reports a tracked ByteEvent as
+   * transmitted.
    * `maybeTxPacketInfo` is the packet that first carried the byte, when the
    * transport reports it.
    */
