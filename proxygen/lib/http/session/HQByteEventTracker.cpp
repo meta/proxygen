@@ -9,6 +9,19 @@
 #include <proxygen/lib/http/session/HQByteEventTracker.h>
 
 namespace {
+using TxPacketInfo =
+    proxygen::HTTPTransactionObserverInterface::TxnBytesEvent::TxPacketInfo;
+
+// The packet that carried a TX event's byte, when the transport reports it.
+folly::Optional<TxPacketInfo> getTxPacketInfo(
+    const quic::ByteEvent& byteEvent) {
+  if (!byteEvent.packetNum.has_value() || !byteEvent.txTime.has_value()) {
+    return folly::none;
+  }
+  return TxPacketInfo{.packetNum = *byteEvent.packetNum,
+                      .txTime = *byteEvent.txTime};
+}
+
 class HQTransportByteEvent
     : public proxygen::TransactionByteEvent
     , public quic::ByteEventCallback {
@@ -20,7 +33,7 @@ class HQTransportByteEvent
     if (txn_) {
       switch (byteEvent.type) {
         case quic::ByteEvent::Type::TX:
-          txn_->onEgressTrackedByteEventTX(*this);
+          txn_->onEgressTrackedByteEventTX(*this, getTxPacketInfo(byteEvent));
           break;
         case quic::ByteEvent::Type::ACK:
           txn_->onEgressTrackedByteEventAck(*this);

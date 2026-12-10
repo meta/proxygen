@@ -1023,8 +1023,14 @@ class HTTPTransaction
 
   /**
    * Invoked by the session when a tracked ByteEvent is transmitted by NIC.
+   * `maybeTxPacketInfo` is the packet that first carried the byte, when the
+   * transport reports it.
    */
-  void onEgressTrackedByteEventTX(const ByteEvent& event);
+  void onEgressTrackedByteEventTX(
+      const ByteEvent& event,
+      const folly::Optional<
+          HTTPTransactionObserverInterface::TxnBytesEvent::TxPacketInfo>&
+          maybeTxPacketInfo = folly::none);
 
   /**
    * Invoked by the session when a tracked ByteEvent is ACKed by remote peer.

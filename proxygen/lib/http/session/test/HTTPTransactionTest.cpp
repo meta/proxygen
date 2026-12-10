@@ -323,6 +323,40 @@ TEST_F(HTTPTransactionObservabilityTest,
 }
 
 TEST_F(HTTPTransactionObservabilityTest,
+       OnBytesEvent_FirstAndLastBodyByteTxCarryTheirPackets) {
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnBytes)
+          .build());
+  const auto txTime = proxygen::SteadyClock::now();
+  const uint64_t packetNum = 7;
+  InSequence s;
+  EXPECT_CALL(*observer, onBytesEvent(Eq(txn_->getObserverAccessor()), _))
+      .WillOnce(
+          [&](HTTPTransactionObserverAccessor*, const TxnBytesEvent& event) {
+            EXPECT_EQ(event.type, TxnBytesEvent::Type::FIRST_BODY_BYTE_TX);
+            ASSERT_TRUE(event.maybeTxPacketInfo.has_value());
+            EXPECT_EQ(event.maybeTxPacketInfo->packetNum, packetNum);
+            EXPECT_EQ(event.maybeTxPacketInfo->txTime, txTime);
+          });
+  EXPECT_CALL(*observer, onBytesEvent(Eq(txn_->getObserverAccessor()), _))
+      .WillOnce(
+          [&](HTTPTransactionObserverAccessor*, const TxnBytesEvent& event) {
+            EXPECT_EQ(event.type, TxnBytesEvent::Type::LAST_BODY_BYTE_TX);
+            EXPECT_FALSE(event.maybeTxPacketInfo.has_value());
+          });
+  txn_->onEgressTrackedByteEventTX(
+      {0 /* byteOffset */, ByteEvent::FIRST_BYTE},
+      TxnBytesEvent::TxPacketInfo{.packetNum = packetNum, .txTime = txTime});
+  txn_->onEgressTrackedByteEventTX({9 /* byteOffset */, ByteEvent::LAST_BYTE});
+
+  // Other tracked bytes have no TX event.
+  EXPECT_CALL(*observer, onBytesEvent(_, _)).Times(0);
+  txn_->onEgressTrackedByteEventTX(
+      {2 /* byteOffset */, ByteEvent::TRACKED_BYTE});
+}
+
+TEST_F(HTTPTransactionObservabilityTest,
        BodyBytesGeneratedIncludesBodyStreamRange) {
   HTTPMessage response;
   response.setStatusCode(200);

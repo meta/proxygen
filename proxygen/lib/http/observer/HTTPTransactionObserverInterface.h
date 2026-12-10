@@ -61,6 +61,17 @@ class HTTPTransactionObserverInterface {
       explicit BodyByteStreamRange(BuilderFields& builderFields);
     };
 
+    /**
+     * The QUIC packet that first carried a tracked byte, and the send time the
+     * transport recorded when writing it. `txTime` doesn't prove the packet
+     * left the host; the event's `timestamp` is when the event was built,
+     * after that write.
+     */
+    struct TxPacketInfo {
+      uint64_t packetNum;
+      proxygen::TimePoint txTime;
+    };
+
     enum class Type : uint8_t {
       LAST_HEADER_BYTE_READ,
       BODY_BYTES_READ,
@@ -71,6 +82,13 @@ class HTTPTransactionObserverInterface {
       LAST_BODY_BYTE_ACK,
       BODY_BYTES_GENERATED,
       HEADER_BYTES_GENERATED,
+      // When the transport first sent the bytes FIRST_BODY_BYTE_ACK and
+      // LAST_BODY_BYTE_ACK track. On HTTP/3 those are the first byte of the
+      // first DATA frame, its header, and the stream's last byte or FIN, so
+      // the packet may carry only that header or only the FIN, and
+      // LAST_BODY_BYTE_TX also fires for a response without a body.
+      FIRST_BODY_BYTE_TX,
+      LAST_BODY_BYTE_TX,
     };
 
     const proxygen::TimePoint timestamp;
@@ -85,6 +103,9 @@ class HTTPTransactionObserverInterface {
     const folly::Optional<std::reference_wrapper<const HTTPMessage>>
         maybeHeadersRef;
     const folly::Optional<BodyByteStreamRange> maybeBodyByteStreamRange;
+    // For FIRST_BODY_BYTE_TX and LAST_BODY_BYTE_TX, the packet that first
+    // carried the byte, when the transport reports it.
+    const folly::Optional<TxPacketInfo> maybeTxPacketInfo;
 
     TxnBytesEvent(TxnBytesEvent&&) = delete;
     TxnBytesEvent& operator=(const TxnBytesEvent&) = delete;
@@ -100,6 +121,7 @@ class HTTPTransactionObserverInterface {
       folly::Optional<std::reference_wrapper<const HTTPMessage>>
           maybeHeadersRef;
       folly::Optional<BodyByteStreamRange> maybeBodyByteStreamRange;
+      folly::Optional<TxPacketInfo> maybeTxPacketInfo;
       explicit BuilderFields() = default;
     };
 
@@ -111,6 +133,7 @@ class HTTPTransactionObserverInterface {
       Builder&& setHeaders(const proxygen::HTTPMessage& headersIn);
       Builder&& setBodyByteStreamRange(
           const BodyByteStreamRange& bodyByteStreamRangeIn);
+      Builder&& setTxPacketInfo(const TxPacketInfo& txPacketInfoIn);
       TxnBytesEvent build() &&;
       explicit Builder() = default;
     };

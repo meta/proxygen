@@ -987,10 +987,26 @@ void HTTPTransaction::onEgressBodyDeliveryCanceled(uint64_t bodyOffset) {
   }
 }
 
-void HTTPTransaction::onEgressTrackedByteEventTX(const ByteEvent& event) {
+void HTTPTransaction::onEgressTrackedByteEventTX(
+    const ByteEvent& event,
+    const folly::Optional<TxnBytesEvent::TxPacketInfo>& maybeTxPacketInfo) {
   DestructorGuard g(this);
   if (transportCallback_) {
     transportCallback_->trackedByteEventTX(event);
+  }
+
+  const bool isFirstByte = event.eventType_ == ByteEvent::FIRST_BYTE;
+  if ((isFirstByte || event.eventType_ == ByteEvent::LAST_BYTE) &&
+      hasBytesEventObservers()) {
+    const auto now = proxygen::SteadyClock::now();
+    auto builder = TxnBytesEvent::Builder().setTimestamp(now).setType(
+        isFirstByte ? TxnBytesEvent::Type::FIRST_BODY_BYTE_TX
+                    : TxnBytesEvent::Type::LAST_BODY_BYTE_TX);
+    if (maybeTxPacketInfo) {
+      builder.setTxPacketInfo(*maybeTxPacketInfo);
+    }
+    const auto e = std::move(builder).build();
+    emitBytesEvent(e);
   }
 }
 

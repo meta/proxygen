@@ -94,6 +94,13 @@ HTTPTransactionObserverInterface::TxnBytesEvent::Builder::
   return std::move(*this);
 }
 
+HTTPTransactionObserverInterface::TxnBytesEvent::Builder&&
+HTTPTransactionObserverInterface::TxnBytesEvent::Builder::setTxPacketInfo(
+    const TxPacketInfo& txPacketInfoIn) {
+  maybeTxPacketInfo = txPacketInfoIn;
+  return std::move(*this);
+}
+
 HTTPTransactionObserverInterface::TxnBytesEvent
 HTTPTransactionObserverInterface::TxnBytesEvent::Builder::build() && {
   return TxnBytesEvent(*this);
@@ -106,7 +113,8 @@ HTTPTransactionObserverInterface::TxnBytesEvent::TxnBytesEvent(
       maybeNumBytes(builderFields.numBytes),
       maybeNumBodyBytes(builderFields.numBodyBytes),
       maybeHeadersRef(builderFields.maybeHeadersRef),
-      maybeBodyByteStreamRange(builderFields.maybeBodyByteStreamRange) {
+      maybeBodyByteStreamRange(builderFields.maybeBodyByteStreamRange),
+      maybeTxPacketInfo(builderFields.maybeTxPacketInfo) {
 }
 
 } // namespace proxygen
