@@ -35,7 +35,7 @@ WORKDIR /proxygen
 RUN apt-get update \
     && ./build/fbcode_builder/getdeps.py install-system-deps --recursive proxygen \
     && rm -rf /var/lib/apt/lists/*
-RUN ./build/fbcode_builder/getdeps.py build --allow-system-packages proxygen
+RUN ./build/fbcode_builder/getdeps.py build --allow-system-packages --src-dir=. proxygen
 
 # Merge proxygen + every dependency install tree into one CMake prefix, so
 # downstream `find_package(proxygen CONFIG)` resolves with zero extra flags.

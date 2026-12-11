@@ -13,7 +13,7 @@ RUN apt-get --yes --fix-missing update
 RUN apt-get install --yes wget net-tools iputils-ping tcpdump ethtool iperf git sudo cmake python3 python3-dev libssl-dev m4 zlib1g-dev gcc g++ pkg-config libsnappy-dev libaio-dev
 RUN mkdir proxygen
 COPY . /proxygen
-RUN cd proxygen && ./getdeps.sh --no-tests --allow-system-packages
+RUN cd proxygen && ./getdeps.sh --no-tests --allow-system-packages --src-dir=.
 RUN ldd /tmp/fbcode_builder_getdeps-ZproxygenZbuildZfbcode_builder-root/build/proxygen/proxygen/httpserver/hq | grep "=> /" | awk '{print $3}' > libs.txt
 RUN tar cvf libs.tar --dereference --files-from=libs.txt
 
