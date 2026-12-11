@@ -918,7 +918,7 @@ void HTTPCoroSession::onMessageBegin(HTTPCodec::StreamID streamID,
 
   // http/1.1 edge-case – read returned bytes after cancel; to prevent new
   // streams from being created, we simply pause the parser here
-  if (!codec_.isReusable()) {
+  if (!codec_.supportsParallelRequests() && !codec_.isReusable()) {
     codec_.setParserPaused(true);
     return;
   }

@@ -3040,6 +3040,25 @@ TEST_P(HTTPDownstreamSessionTest, SendGoaway) {
   evb_.loop();
 }
 
+TEST_P(HQDownstreamSessionTest, NewStreamAfterDoubleGoawayDrainIsServed) {
+  session_->enableDoubleGoawayDrain();
+  static_cast<wangle::ManagedConnection *>(session_)->notifyPendingShutdown();
+  auto id = sendRequest("/");
+
+  auto handler =
+      addSimpleStrictHandler([this](folly::EventBase *evb,
+                                    HTTPSessionContextPtr /*ctx*/,
+                                    HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+
+  evb_.loop();
+  expectResponse(id, 200);
+  parseOutput();
+}
+
 TEST_P(HTTPDownstreamSessionTest, CloseWhenIdleNoStreams) {
   // Should shutdown immediately
   session_->setConnectionReadTimeout(std::chrono::milliseconds(250));
