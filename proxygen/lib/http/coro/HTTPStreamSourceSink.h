@@ -154,6 +154,11 @@ class HTTPStreamSourceUpstreamSink
   void setEgressRateDemotion(uint64_t /*bitsPerSecond*/,
                              HTTPPriority /*demotedPriority*/) override {
   }
+  bool addTransactionObserver(
+      std::shared_ptr<HTTPTransactionObserverContainer::Observer> /*observer*/)
+      override {
+    return false;
+  }
   // Timeout
   void setIdleTimeout(std::chrono::milliseconds timeout) override {
     // TODO(@damlaj): implement

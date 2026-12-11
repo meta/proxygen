@@ -18,6 +18,7 @@
 #include <proxygen/lib/http/session/HTTPTransaction.h>
 #include <proxygen/lib/http/session/test/HTTPTransactionMocks.h>
 #include <proxygen/lib/http/session/test/MockHTTPTransactionObserver.h>
+#include <proxygen/lib/http/sink/HTTPTransactionSink.h>
 #include <string>
 
 using namespace proxygen;
@@ -155,6 +156,19 @@ TEST_F(HTTPTransactionObservabilityTest, ObserverAttachedDetached) {
   auto observer = addMockTxnObserver(eventSet);
   EXPECT_CALL(*observer, detached(Eq(txn_->getObserverAccessor()))).Times(1);
   txn_->removeObserver(observer.get());
+}
+
+// A sink over the transaction hands it the observer: with no other reference
+// left, the observer lives until the transaction is destroyed.
+TEST_F(HTTPTransactionObservabilityTest, SinkHandsTheTransactionTheObserver) {
+  HTTPTransactionSink sink(txn_.get());
+  auto observer = std::make_shared<NiceMock<MockHTTPTransactionObserver>>(
+      MockHTTPTransactionObserver::EventSet());
+  EXPECT_CALL(*observer, attached(Eq(txn_->getObserverAccessor())));
+  EXPECT_CALL(*observer, destroyed(Eq(txn_->getObserverAccessor()), _));
+
+  EXPECT_TRUE(sink.addTransactionObserver(std::move(observer)));
+  txn_ = nullptr;
 }
 
 TEST_F(HTTPTransactionObservabilityTest, ObserverAttachedDestroyed) {

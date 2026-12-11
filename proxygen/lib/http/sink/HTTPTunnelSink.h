@@ -152,6 +152,11 @@ class HTTPTunnelSink
   void setEgressRateDemotion(uint64_t, HTTPPriority) override {
   }
 
+  bool addTransactionObserver(
+      std::shared_ptr<HTTPTransactionObserverContainer::Observer>) override {
+    return false;
+  }
+
   void timeoutExpired() noexcept override;
 
   void setIdleTimeout(std::chrono::milliseconds timeout) override;

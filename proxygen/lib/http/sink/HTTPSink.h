@@ -10,13 +10,19 @@
 
 #include <folly/CppAttributes.h>
 #include <proxygen/lib/http/HTTPMessage.h>
+#include <proxygen/lib/http/codec/HTTPCodec.h>
+#include <proxygen/lib/http/observer/HTTPTransactionObserverContainer.h>
 #include <proxygen/lib/http/sink/FlowControlInfo.h>
 
 namespace folly {
 class AsyncTransport;
-}
+class AsyncTransportCertificate;
+} // namespace folly
 namespace quic {
 class QuicSocket;
+}
+namespace wangle {
+struct TransportInfo;
 }
 
 namespace proxygen {
@@ -91,6 +97,13 @@ class HTTPSink {
   virtual void setEgressRateLimit(uint64_t bitsPerSecond) = 0;
   virtual void setEgressRateDemotion(uint64_t bitsPerSecond,
                                      HTTPPriority demotedPriority) = 0;
+  // Observers
+  // Adds an observer of the HTTP transaction behind this sink. The transaction
+  // shares ownership of the observer until the transaction is destroyed or the
+  // observer is removed, and calls its attached() before this returns.
+  // Returns false, adding nothing, when there is no such transaction.
+  virtual bool addTransactionObserver(
+      std::shared_ptr<HTTPTransactionObserverContainer::Observer> observer) = 0;
   // Client timeout
   virtual void timeoutExpired() = 0;
   virtual void setIdleTimeout(std::chrono::milliseconds timeout) = 0;

@@ -45,6 +45,12 @@ class HTTPTransactionSink : public HTTPSink {
   bool addSessionObserver(
       HTTPSessionObserverContainer::ManagedObserver*) noexcept;
 
+  bool addTransactionObserver(
+      std::shared_ptr<HTTPTransactionObserverContainer::Observer> observer)
+      override {
+    return httpTransaction_->addObserver(std::move(observer));
+  }
+
   [[nodiscard]] folly::Optional<HTTPCodec::StreamID> getStreamID()
       const override {
     return httpTransaction_->getID();

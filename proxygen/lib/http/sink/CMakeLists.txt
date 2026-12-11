@@ -22,7 +22,9 @@ proxygen_add_library(proxygen_http_sink_flow_control_info)
 
 proxygen_add_library(proxygen_http_sink_client_sink_interface
   EXPORTED_DEPS
+    proxygen_http_codec_codec_common
     proxygen_http_message
+    proxygen_http_observer_http_transaction_observer_container
     proxygen_http_sink_flow_control_info
     Folly::folly_cpp_attributes
 )
