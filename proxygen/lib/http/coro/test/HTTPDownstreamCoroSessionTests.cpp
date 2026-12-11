@@ -4519,6 +4519,39 @@ TEST_P(HQDownstreamSessionTest, DatagramNotSupportedTransport) {
                 HTTP3::ErrorCode::HTTP_SETTINGS_ERROR));
 }
 
+TEST_P(HQDownstreamSessionTest, ConnectProtocolWithoutTransportDatagram) {
+  session_->closeWhenIdle();
+  evb_.loop();
+
+  TestCoroMultiplexTransport muxTransport(&evb_, direction_);
+  transport_ = &muxTransport;
+  auto codec = std::make_unique<hq::HQMultiCodec>(direction_);
+  wangle::TransportInfo tinfo;
+  auto session =
+      HTTPCoroSession::makeDownstreamCoroSession(muxTransport.getSocket(),
+                                                 handler_,
+                                                 std::move(codec),
+                                                 std::move(tinfo))
+          .get();
+  folly::coro::co_withCancellation(cancellationSource_.getToken(),
+                                   session->run())
+      .start();
+  loopN(4);
+
+  EXPECT_CALL(*muxTransport.getSocket(), getDatagramSizeLimit())
+      .WillRepeatedly(Return(0));
+  auto peerCodec = std::make_unique<hq::HQMultiCodec>(oppositeDirection());
+  setTestCodecSetting(
+      peerCodec->getEgressSettings(), SettingsId::ENABLE_CONNECT_PROTOCOL, 1);
+  peerCodec->generateSettings(writeBuf_);
+  muxTransport.addReadEvent(writeBuf_.move(), false);
+  loopN(4);
+
+  EXPECT_FALSE(muxTransport.socketDriver_.getConnErrorCode().has_value());
+  session->closeWhenIdle();
+  evb_.loop();
+}
+
 TEST_P(HQDownstreamSessionDatagramTest, RxDatagramInvalidStreamId) {
   auto &socketDriver = muxTransport_->socketDriver_;
   EXPECT_GT(session_->getDatagramSizeLimit(), 0);

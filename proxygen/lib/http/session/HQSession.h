@@ -700,7 +700,10 @@ class HQSession
   virtual void onConnectionSetupErrorHandler(
       quic::QuicError error) noexcept = 0;
 
-  void applySettings(const SettingsList& settings);
+  // Default and cached 0-RTT settings are ASSUMED until the peer's SETTINGS
+  // arrive.
+  enum class SettingsSource : uint8_t { ASSUMED, PEER };
+  void applySettings(const SettingsList& settings, SettingsSource source);
 
   virtual void connectSuccess() noexcept {
   }

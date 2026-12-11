@@ -1675,8 +1675,8 @@ void HTTPQuicCoroSession::onSettings(const SettingsList& settings) {
         case hq::SettingId::MAX_HEADER_LIST_SIZE:
           // this setting is stored in ingressSettings_ and enforced in the
           // StreamCodec
-          break;
         case hq::SettingId::ENABLE_CONNECT_PROTOCOL:
+          break;
         case hq::SettingId::H3_DATAGRAM:
         case hq::SettingId::H3_DATAGRAM_RFC:
           // If H3 datagram is enabled but datagram was not negotiated at the

@@ -2453,6 +2453,36 @@ TEST_P(HQDownstreamSessionTestDatagram, BufferedDatagramDroppedOnNon2xx) {
   hqSession_->dropConnection();
 }
 
+// The server enables H3 datagrams, but the client does not negotiate QUIC
+// datagrams. Each test sends the client's SETTINGS.
+class HQDownstreamSessionTestNoTransportDatagram
+    : public HQDownstreamSessionTest {
+ public:
+  void SetUp() override {
+    SetUpBase();
+    EXPECT_CALL(*socketDriver_->getSocket(), getDatagramSizeLimit())
+        .WillRepeatedly(Return(0));
+    SetUpOnTransportReady();
+  }
+};
+
+TEST_P(HQDownstreamSessionTestNoTransportDatagram, PeerWithoutH3Datagram) {
+  egressSettings_.unsetSetting(SettingsId::_HQ_DATAGRAM);
+  sendSettings();
+  auto idh = checkRequest();
+  flushRequestsAndLoop();
+  EXPECT_TRUE(socketDriver_->streams_[idh.first].writeEOF);
+  EXPECT_FALSE(socketDriver_->streams_[kConnectionStreamId].error.has_value());
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTestNoTransportDatagram, PeerWithH3Datagram) {
+  sendSettings();
+  flushRequestsAndLoop();
+  EXPECT_EQ(*socketDriver_->streams_[kConnectionStreamId].error,
+            HTTP3::ErrorCode::HTTP_SETTINGS_ERROR);
+}
+
 namespace {
 HTTPMessage getWebsocketRequest() {
   auto req = getGetRequest("/websocket");
@@ -3809,6 +3839,17 @@ INSTANTIATE_TEST_SUITE_P(HQDownstreamSessionTest,
                            TestParams tp;
                            tp.alpn_ = "h3";
                            tp.datagrams_ = true;
+                           return tp;
+                         }()),
+                         paramsToTestName);
+
+INSTANTIATE_TEST_SUITE_P(HQDownstreamSessionTest,
+                         HQDownstreamSessionTestNoTransportDatagram,
+                         Values([] {
+                           TestParams tp;
+                           tp.alpn_ = "h3";
+                           tp.datagrams_ = true;
+                           tp.shouldSendSettings_ = false;
                            return tp;
                          }()),
                          paramsToTestName);

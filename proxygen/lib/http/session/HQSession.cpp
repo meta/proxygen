@@ -397,9 +397,10 @@ bool HQSession::onWriteCipherAvailableCommon() noexcept {
     // hasSettings() is true when validate() successfully parsed cached
     // settings from the ticket. Old tickets without app params won't have
     // settings.
-    applySettings(earlyDataHandler_->getSettings().getAllSettings());
+    applySettings(earlyDataHandler_->getSettings().getAllSettings(),
+                  SettingsSource::ASSUMED);
   } else {
-    applySettings(defaultSettings);
+    applySettings(defaultSettings, SettingsSource::ASSUMED);
   }
 
   return true;
@@ -1597,7 +1598,7 @@ void HQSession::headersComplete(HTTPMessage* /*msg*/) {
 }
 
 void HQSession::onSettings(const SettingsList& settings) {
-  applySettings(settings);
+  applySettings(settings, SettingsSource::PEER);
   if (earlyDataHandler_) {
     earlyDataHandler_->setCurrentSettings(settings);
   }
@@ -1613,7 +1614,8 @@ void HQSession::onSettings(const SettingsList& settings) {
   }
 }
 
-void HQSession::applySettings(const SettingsList& settings) {
+void HQSession::applySettings(const SettingsList& settings,
+                              SettingsSource source) {
   DestructorGuard g(this);
   VLOG(3) << "Got SETTINGS sess=" << *this;
 
@@ -1667,7 +1669,8 @@ void HQSession::applySettings(const SettingsList& settings) {
 
   // If H3 datagram is enabled but datagram was not negotiated at the
   // transport, close the connection
-  if (datagram && sock_->getDatagramSizeLimit() == 0) {
+  if (source == SettingsSource::PEER && datagram &&
+      sock_->getDatagramSizeLimit() == 0) {
     dropConnectionAsync(
         quic::QuicError(HTTP3::ErrorCode::HTTP_SETTINGS_ERROR,
                         "H3_DATAGRAM without transport support"),
