@@ -3087,6 +3087,77 @@ TEST_P(HTTPDownstreamSessionTest, CloseWhenIdleWithStream) {
   parseOutput();
 }
 
+TEST_P(H2DownstreamSessionTest, ObservesIngressEomBeforeBodyIsRead) {
+  const auto id = sendRequestHeader(getPostRequest(3), false);
+  transport_->addReadEvent(id, writeBuf_.move(), false);
+
+  auto handler =
+      addSimpleStrictHandler([&](folly::EventBase *,
+                                 HTTPSessionContextPtr ctx,
+                                 HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::POST, "/", false);
+        folly::coro::Baton observed;
+        std::chrono::steady_clock::time_point timestamp;
+        ctx->setIngressEomCallback(id, [&](auto ingressEom) noexcept {
+          timestamp = ingressEom;
+          observed.post();
+        });
+        EXPECT_EQ(timestamp, std::chrono::steady_clock::time_point{});
+        sendBody(id, makeBuf(3), /*eom=*/true, /*flush=*/true);
+        co_await observed;
+
+        auto replayed = std::chrono::steady_clock::time_point{};
+        ctx->setIngressEomCallback(
+            id, [&](auto ingressEom) noexcept { replayed = ingressEom; });
+        EXPECT_EQ(replayed, timestamp);
+        auto body = co_await requestSource.readBodyEvent();
+        EXPECT_TRUE(body.eom);
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(10));
+      });
+
+  evb_.loop();
+  expectResponse(id, 200);
+  parseOutput();
+}
+
+TEST_P(H2DownstreamSessionTest, IngressEomCallbackCanDetachStream) {
+  const auto id = sendRequestHeader(getPostRequest(0), false);
+  transport_->addReadEvent(id, writeBuf_.move(), false);
+
+  HTTPSourceHolder request;
+  size_t eomCalls = 0;
+  bool readEom = false;
+  EXPECT_CALL(lifecycleObs_, onRequestEnd(_, _)).WillOnce([&](auto &, auto) {
+    sendBody(id, nullptr, /*eom=*/true, /*flush=*/true);
+  });
+  auto handler = addSimpleStrictHandler(
+      [&](folly::EventBase *evb,
+          HTTPSessionContextPtr ctx,
+          HTTPSourceHolder source) -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(source, HTTPMethod::POST, "/", false);
+        request = std::move(source);
+        ctx->setIngressEomCallback(id, [&, evb](auto) noexcept {
+          ++eomCalls;
+          EXPECT_EQ(session_->numIncomingStreams(), 1);
+          // EOM is queued and egress is complete, so this read detaches inline.
+          folly::coro::co_withExecutor(evb, request.readBodyEvent())
+              .startInlineUnsafe([&](folly::Try<HTTPBodyEvent> &&body) {
+                ASSERT_TRUE(body.hasValue());
+                readEom = body->eom;
+              });
+          EXPECT_TRUE(readEom);
+          EXPECT_EQ(session_->numIncomingStreams(), 0);
+        });
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(10));
+      });
+
+  evb_.loop();
+  EXPECT_EQ(eomCalls, 1);
+  expectResponse(id, 200);
+  parseOutput();
+}
+
 TEST_P(HTTPDownstreamSessionTest, EOFWithStream) {
   auto id = sendRequestHeader(getPostRequest(20), false);
   transport_->addReadEvent(id, writeBuf_.move(), false);

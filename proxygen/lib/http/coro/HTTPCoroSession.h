@@ -85,6 +85,14 @@ class HTTPSessionContext
       const = 0;
   virtual void addLifecycleObserver(LifecycleObserver* cb) = 0;
   virtual void removeLifecycleObserver(LifecycleObserver* cb) = 0;
+
+  using IngressEomCallback =
+      folly::Function<void(std::chrono::steady_clock::time_point)>;
+  // One-shot observer for downstream ingress EOM, independent of body reads.
+  // Register a nonempty, nonthrowing callback on the owning EventBase. An
+  // already-received EOM is replayed inline. Nonstream contexts do nothing.
+  virtual void setIngressEomCallback(HTTPCodec::StreamID, IngressEomCallback) {
+  }
 };
 
 using HTTPSessionContextPtr = detail::KeepAlivePtr<HTTPSessionContext>;
@@ -461,9 +469,14 @@ class HTTPCoroSession
   void dropConnection(const std::string& errorMsg = "") override;
 
   // Resets one stream as a peer reset would, keeping the connection up (on
-  // HTTP/1.x, the connection closes once writes drain). Returns false if `id`
-  // is unknown or its response already ended or was reset.
-  bool resetStream(HTTPCodec::StreamID id, HTTPErrorCode error);
+  // HTTP/1.x, the connection closes once writes drain). By default a stream
+  // whose egress is complete is left alone. Callers can opt in to cancelling
+  // an upstream stream whose request has ended but response is still open.
+  bool resetStream(HTTPCodec::StreamID id,
+                   HTTPErrorCode error,
+                   bool includeHalfClosedUpstream = false);
+  void setIngressEomCallback(HTTPCodec::StreamID id,
+                             IngressEomCallback callback) override;
 
   // How long to wait in read() before initiating a graceful close.
   virtual void setConnectionReadTimeout(std::chrono::milliseconds timeout) {

@@ -114,7 +114,9 @@ class HTTPStreamSource : public HTTPSource {
                    bool eom = false);
   void trailers(std::unique_ptr<HTTPHeaders> trailers);
   void padding(uint16_t bytes);
-  void eom();
+  // Returns whether ingress completed normally, even if waking the reader
+  // releases the source before this call returns.
+  bool eom();
   void abort(HTTPErrorCode error,
              std::string_view details = "",
              std::string context = {});
@@ -249,25 +251,24 @@ class HTTPStreamSource : public HTTPSource {
     return true;
   }
 
-  void validateContentLength(bool eom = false, size_t addedBodyLength = 0) {
+  bool validateContentLength(bool eom = false, size_t addedBodyLength = 0) {
     if (!shouldValidateContentLength_) {
-      return;
+      return true;
     }
     if (addedBodyLength > expectedIngressContentLengthRemaining_) {
       contentLengthMismatchOnIngress(
           (addedBodyLength - expectedIngressContentLengthRemaining_) +
           expectedIngressContentLength_);
-    } else {
-      expectedIngressContentLengthRemaining_ -= addedBodyLength;
+      return false;
     }
-    if (eom) {
-      // Empty body ok with Content-Length set for HEAD responses and some 304
-      // responses
-      if (expectedIngressContentLengthRemaining_ > 0) {
-        contentLengthMismatchOnIngress(expectedIngressContentLength_ -
-                                       expectedIngressContentLengthRemaining_);
-      }
+    expectedIngressContentLengthRemaining_ -= addedBodyLength;
+    // Empty body is OK with Content-Length set for HEAD and some 304 responses.
+    if (eom && expectedIngressContentLengthRemaining_ > 0) {
+      contentLengthMismatchOnIngress(expectedIngressContentLength_ -
+                                     expectedIngressContentLengthRemaining_);
+      return false;
     }
+    return true;
   }
 
   void updateFlowControl(size_t length) {

@@ -188,6 +188,8 @@ struct HTTPCoroSession::StreamState {
 
  public:
   HTTPStreamSource streamSource;
+  std::chrono::steady_clock::time_point ingressEomAt;
+  std::unique_ptr<IngressEomCallback> ingressEomCallback;
   struct {
     folly::CancellationSource ingress, egress;
   } cs;
@@ -1229,7 +1231,24 @@ void HTTPCoroSession::onMessageComplete(HTTPCodec::StreamID streamID,
     decrementPushStreamCount(*stream);
   }
   if (!upgrade) {
-    stream->streamSource.eom();
+    const bool observeEom =
+        isDownstream() &&
+        stream->ingressEomAt == std::chrono::steady_clock::time_point{};
+    if (!observeEom) {
+      stream->streamSource.eom();
+    } else {
+      // A reader woken by eom() can complete and detach the stream inline.
+      auto callback = std::move(stream->ingressEomCallback);
+      const auto ingressEomAt = std::chrono::steady_clock::now();
+      if (stream->streamSource.eom()) {
+        if (auto* request = findStream(streamID)) {
+          request->ingressEomAt = ingressEomAt;
+        }
+        if (callback) {
+          (*callback)(ingressEomAt);
+        }
+      }
+    }
   } // else, this is a 200 reply to a CONNECT?  Or WS?
 
   // handle http/1.1 keep-alive=false
@@ -2465,11 +2484,31 @@ folly::coro::Task<void> HTTPCoroSession::transferRequestBody(
   checkForDetach(stream);
 }
 
-bool HTTPCoroSession::resetStream(HTTPCodec::StreamID id, HTTPErrorCode error) {
+void HTTPCoroSession::setIngressEomCallback(HTTPCodec::StreamID id,
+                                            IngressEomCallback callback) {
+  XCHECK(eventBase_->isInEventBaseThread());
+  if (!isDownstream()) {
+    return;
+  }
+  if (auto* stream = findStream(id)) {
+    if (stream->ingressEomAt != std::chrono::steady_clock::time_point{}) {
+      callback(stream->ingressEomAt);
+    } else {
+      stream->ingressEomCallback =
+          std::make_unique<IngressEomCallback>(std::move(callback));
+    }
+  }
+}
+
+bool HTTPCoroSession::resetStream(HTTPCodec::StreamID id,
+                                  HTTPErrorCode error,
+                                  bool includeHalfClosedUpstream) {
   XCHECK(eventBase_->isInEventBaseThread());
 
   auto* stream = findStream(id);
-  if (!stream || stream->isEgressComplete()) {
+  if (!stream || (stream->isEgressComplete() &&
+                  !(includeHalfClosedUpstream && isUpstream() &&
+                    !stream->streamSource.inputFinished()))) {
     return false;
   }
   XLOG(DBG4) << "Application reset stream id=" << id << " sess=" << *this;
