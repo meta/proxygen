@@ -1818,13 +1818,33 @@ void HTTPCoroSession::sourceComplete(HTTPCodec::StreamID id,
   } else if (!stream->streamSource.isEOMSeen() || !stream->isEgressComplete()) {
     // Need to send a RST_STREAM
     auto egressErrorCode = sourceCompleteErr2ErrorCode(error->code);
+    if (error->code == HTTPErrorCode::CORO_CANCELLED && isDownstream() &&
+        codec_.supportsParallelRequests() && !stream->errorStatusCode &&
+        !stream->cs.egress.isCancellationRequested()) {
+      // The reader cancelled its read of the request; this session did not
+      // reset the stream. That is a choice to stop reading, not an error, so
+      // let the response finish and then stop the request with NO_ERROR. For
+      // example, a proxy cancels the read when its upstream ends the request
+      // after a complete response (RFC 9113 Section 8.1); resetting here would
+      // drop the response it is about to forward.
+      egressErrorCode = HTTPErrorCode::NO_ERROR;
+    }
     if (!stream->isUpgraded() ||
         egressErrorCode == HTTPErrorCode::FLOW_CONTROL_ERROR ||
         egressErrorCode == HTTPErrorCode::PROTOCOL_ERROR) {
       if (isNoError(egressErrorCode) && isDownstream()) {
-        // delay STOP_SENDING w/ NO_ERROR until egress EOM (except for
-        // http/1.1)
-        stream->setDeferredStopSending(codec_.supportsParallelRequests());
+        if (stream->isEgressComplete()) {
+          // egressFinished already ran, so a deferred STOP_SENDING would
+          // never be sent and the stream would never detach.
+          if (codec_.supportsParallelRequests()) {
+            handleDeferredStopSending(id);
+          }
+          checkForDetach(*stream);
+        } else {
+          // delay STOP_SENDING w/ NO_ERROR until egress EOM (except for
+          // http/1.1)
+          stream->setDeferredStopSending(codec_.supportsParallelRequests());
+        }
       } else {
         // egress bidirectional reset
         egressResetStream(id,

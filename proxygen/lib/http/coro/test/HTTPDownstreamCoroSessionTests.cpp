@@ -2645,6 +2645,134 @@ TEST_P(H2QDownstreamSessionTest, StopRequestSourceWithWireError) {
   parseOutput();
 }
 
+TEST_P(H2QDownstreamSessionTest, StopRequestSourceNoErrorAfterResponse) {
+  // The request is stopped with NO_ERROR only after the response is fully
+  // sent, eg: by a proxy whose upstream got an early response. The stream
+  // must still send RST_STREAM(NO_ERROR) (H3: STOP_SENDING) and detach.
+  auto id = sendRequest("/", makeBuf(100), /*eom=*/false);
+  HTTPSourceHolder savedRequest;
+  auto handler = addSimpleStrictHandler(
+      [this, &savedRequest](folly::EventBase *,
+                            HTTPSessionContextPtr,
+                            HTTPSourceHolder requestSource)
+          -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::POST, "/", false);
+        savedRequest = std::move(requestSource);
+        co_return HTTPFixedSource::makeFixedResponse(204);
+      });
+  loopN(6);
+  EXPECT_EQ(session_->numIncomingStreams(), 1);
+
+  // The session can finish once the stream detaches, so don't touch it after.
+  EXPECT_CALL(lifecycleObs_, onTransactionDetached(_));
+  savedRequest.stopReading(HTTPErrorCode::NO_ERROR);
+  loopN(2);
+  expectResponse(id, 204, nullptr, /*expectBody=*/false);
+  if (isHQ()) {
+    EXPECT_EQ(muxTransport_->socketDriver_.streams_[id].error,
+              HTTP3::ErrorCode::HTTP_NO_ERROR);
+  } else {
+    expectStreamAbort(id, ErrorCode::NO_ERROR);
+  }
+  parseOutput();
+}
+
+// Reads the request body until it fails and records the error code.
+static folly::coro::Task<void> readRequestUntilError(
+    HTTPSourceHolder requestSource, folly::Optional<HTTPErrorCode> &error) {
+  while (true) {
+    auto event = co_await co_awaitTry(readBodyEventNoSuspend(requestSource));
+    if (event.hasException()) {
+      error = getHTTPError(event).code;
+      co_return;
+    }
+  }
+}
+
+TEST_P(H2QDownstreamSessionTest, CancelledRequestReadStopsAfterResponse) {
+  // A proxy cancels its read of the request body when its upstream ends the
+  // request after a complete response (RFC 9113 Section 8.1), then forwards
+  // that response. The session didn't reset the stream, so the response must
+  // go out in full, followed by RST_STREAM(NO_ERROR) (H3: STOP_SENDING).
+  auto id = sendRequest("/", makeBuf(100), /*eom=*/false);
+  folly::CancellationSource readCancel;
+  folly::Optional<HTTPErrorCode> readError;
+  auto handler = addSimpleStrictHandler(
+      [this, &readCancel, &readError](folly::EventBase *evb,
+                                      HTTPSessionContextPtr,
+                                      HTTPSourceHolder requestSource)
+          -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::POST, "/", false);
+        co_withExecutor(
+            evb,
+            folly::coro::co_withCancellation(
+                readCancel.getToken(),
+                readRequestUntilError(std::move(requestSource), readError)))
+            .start();
+        co_await rescheduleN(2);
+        EXPECT_FALSE(readError.has_value());
+        readCancel.requestCancellation();
+        co_await rescheduleN(2);
+        EXPECT_EQ(readError, HTTPErrorCode::CORO_CANCELLED);
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+  // The session can finish once the stream detaches, so don't touch it after.
+  EXPECT_CALL(lifecycleObs_, onTransactionDetached(_));
+  loopN(10);
+  expectResponse(id, 200);
+  if (isHQ()) {
+    EXPECT_EQ(muxTransport_->socketDriver_.streams_[id].error,
+              HTTP3::ErrorCode::HTTP_NO_ERROR);
+  } else {
+    expectStreamAbort(id, ErrorCode::NO_ERROR);
+  }
+  parseOutput();
+}
+
+TEST_P(H2QDownstreamSessionTest, CancelledRequestReadAfterResponseStops) {
+  // The read is cancelled only after the response is fully sent. The stream
+  // must still send RST_STREAM(NO_ERROR) (H3: STOP_SENDING) and detach.
+  auto id = sendRequest("/", makeBuf(100), /*eom=*/false);
+  folly::CancellationSource readCancel;
+  folly::Optional<HTTPErrorCode> readError;
+  auto handler = addSimpleStrictHandler(
+      [this, &readCancel, &readError](folly::EventBase *evb,
+                                      HTTPSessionContextPtr,
+                                      HTTPSourceHolder requestSource)
+          -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::POST, "/", false);
+        co_withExecutor(
+            evb,
+            folly::coro::co_withCancellation(
+                readCancel.getToken(),
+                readRequestUntilError(std::move(requestSource), readError)))
+            .start();
+        co_return HTTPFixedSource::makeFixedResponse(204);
+      });
+  // Don't block: the pending read's timeout would fire while waiting.
+  auto loopNonBlocking = [this](size_t n) {
+    for (size_t i = 0; i < n; i++) {
+      evb_.loopOnce(EVLOOP_NONBLOCK);
+    }
+  };
+  loopNonBlocking(10);
+  EXPECT_EQ(session_->numIncomingStreams(), 1);
+  EXPECT_FALSE(readError.has_value());
+
+  EXPECT_CALL(lifecycleObs_, onTransactionDetached(_));
+  readCancel.requestCancellation();
+  loopNonBlocking(10);
+  EXPECT_EQ(readError, HTTPErrorCode::CORO_CANCELLED);
+  expectResponse(id, 204, nullptr, /*expectBody=*/false);
+  if (isHQ()) {
+    EXPECT_EQ(muxTransport_->socketDriver_.streams_[id].error,
+              HTTP3::ErrorCode::HTTP_NO_ERROR);
+  } else {
+    expectStreamAbort(id, ErrorCode::NO_ERROR);
+  }
+  parseOutput();
+}
+
 // Push tests -- H2/Q only, H1 doesn't support push
 TEST_P(H2QDownstreamSessionTest, Push) {
   // Receive a request and send a complete response including a complete push
