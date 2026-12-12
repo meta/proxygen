@@ -107,9 +107,16 @@ bool HeaderDecodeInfo::onHeader(const HPACKHeaderName& name,
   } else {
     regularHeaderSeen_ = true;
     switch (headerCode) {
+      // RFC 9113 section 8.2.2 and RFC 9114 section 4.2: a field section
+      // carrying any connection-specific field is malformed, not just one
+      // carrying Connection.
       case HTTP_HEADER_CONNECTION:
+      case HTTP_HEADER_KEEP_ALIVE:
+      case HTTP_HEADER_PROXY_CONNECTION:
+      case HTTP_HEADER_TRANSFER_ENCODING:
+      case HTTP_HEADER_UPGRADE:
         error.set("connection-header-forbidden",
-                  folly::to<string>("value=", valueSp));
+                  folly::to<string>("name=", nameSp, " value=", valueSp));
         return false;
       case HTTP_HEADER_CONTENT_LENGTH: {
         const auto cl = headers.getSingleOrNullptr(HTTP_HEADER_CONTENT_LENGTH);
