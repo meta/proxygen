@@ -22,6 +22,7 @@
 #include <proxygen/lib/http/session/test/MockQuicSocketDriver.h>
 #include <proxygen/lib/http/session/test/MockSessionObserver.h>
 #include <proxygen/lib/http/webtransport/test/Mocks.h>
+#include <quic/QuicConstants.h>
 #include <quic/api/test/MockQuicSocket.h>
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <wangle/acceptor/ConnectionManager.h>
@@ -4184,7 +4185,17 @@ INSTANTIATE_TEST_SUITE_P(HQDownstreamSessionTest,
                          }()),
                          paramsToTestName);
 
-class HQDownstreamSessionTestPriorityRate : public HQDownstreamSessionTest {};
+class HQDownstreamSessionTestPriorityRate : public HQDownstreamSessionTest {
+ protected:
+  // The client asks for its PRIORITY_UPDATEs to replace r and b (bit 2).
+  void replaceRateAndBurstOnUpdate() {
+    EXPECT_CALL(*socketDriver_->getSocket(), getPeerPriorityQueueConfig())
+        .WillRepeatedly(Return(quic::Optional<uint64_t>(
+            quic::kPriorityQueueConfigBroker |
+            quic::kPriorityQueueConfigBrokerGate |
+            quic::kPriorityQueueConfigBrokerReplaceOnUpdate)));
+  }
+};
 TEST_P(HQDownstreamSessionTestPriorityRate, EgressRateLimitFromPriorityHeader) {
   // requiredBps should be cached when r > 0 in Priority header
   auto req = getGetRequest();
@@ -4219,6 +4230,158 @@ TEST_P(HQDownstreamSessionTestPriorityRate, BurstFromPriorityHeader) {
     EXPECT_CALL(*socketDriver_->getSocket(),
                 getStreamPriority(handler->txn_->getID()))
         .WillRepeatedly(Return(quic::HTTPPriorityQueue::Priority(2, true)));
+
+    auto priority = handler->txn_->getHTTPPriority();
+    ASSERT_TRUE(priority.hasValue());
+    EXPECT_EQ(priority->requiredBps, 311860);
+    EXPECT_EQ(priority->burstBytes, 9376);
+    handler->sendReplyWithBody(200, 100);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+// With bit 2, a PRIORITY_UPDATE replaces r and b: one that leaves them out
+// clears them.
+TEST_P(HQDownstreamSessionTestPriorityRate,
+       PriorityUpdateReplacesRateAndBurst) {
+  replaceRateAndBurstOnUpdate();
+  auto req = getGetRequest();
+  req.getHeaders().add(HTTP_HEADER_PRIORITY, "u=2, i, r=311860, b=9376");
+
+  auto id = sendRequest(req);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&]() {
+    EXPECT_CALL(*socketDriver_->getSocket(),
+                getStreamPriority(handler->txn_->getID()))
+        .WillRepeatedly(Return(quic::HTTPPriorityQueue::Priority(2, true)));
+
+    hqSession_->onPriority(id, HTTPPriority(2, true, 0, false, 622000, 50000));
+    auto priority = handler->txn_->getHTTPPriority();
+    ASSERT_TRUE(priority.hasValue());
+    EXPECT_EQ(priority->requiredBps, 622000);
+    EXPECT_EQ(priority->burstBytes, 50000);
+
+    hqSession_->onPriority(id, HTTPPriority(2, true));
+    priority = handler->txn_->getHTTPPriority();
+    ASSERT_TRUE(priority.hasValue());
+    EXPECT_FALSE(priority->requiredBps.has_value());
+    EXPECT_FALSE(priority->burstBytes.has_value());
+    handler->sendReplyWithBody(200, 100);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+// With bit 2, a PRIORITY_UPDATE that arrives before the request replaces its
+// header's r and b too.
+TEST_P(HQDownstreamSessionTestPriorityRate,
+       BufferedPriorityUpdateReplacesRateAndBurst) {
+  replaceRateAndBurstOnUpdate();
+  hqSession_->onPriority(0, HTTPPriority(2, true, 0, false, 622000, 50000));
+  auto req = getGetRequest();
+  req.getHeaders().add(HTTP_HEADER_PRIORITY, "u=2, i, r=311860, b=9376");
+
+  auto id = sendRequest(req);
+  EXPECT_EQ(id, 0);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&]() {
+    EXPECT_CALL(*socketDriver_->getSocket(),
+                getStreamPriority(handler->txn_->getID()))
+        .WillRepeatedly(Return(quic::HTTPPriorityQueue::Priority(2, true)));
+
+    auto priority = handler->txn_->getHTTPPriority();
+    ASSERT_TRUE(priority.hasValue());
+    EXPECT_EQ(priority->requiredBps, 622000);
+    EXPECT_EQ(priority->burstBytes, 50000);
+    handler->sendReplyWithBody(200, 100);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+// Updates that all arrive before the request apply the latest, and with bit 2
+// its r and b replace the header's.
+TEST_P(HQDownstreamSessionTestPriorityRate,
+       LatestBufferedPriorityUpdateApplies) {
+  replaceRateAndBurstOnUpdate();
+  hqSession_->onPriority(0, HTTPPriority(1, false, 0, false, 100000, 1000));
+  hqSession_->onPriority(0, HTTPPriority(2, true, 0, false, 200000, 2000));
+  hqSession_->onPriority(0, HTTPPriority(5, true, 0, false, 622000, 50000));
+  socketDriver_->expectSetPriority(0,
+                                   quic::HTTPPriorityQueue::Priority(5, true));
+  auto req = getGetRequest();
+  req.getHeaders().add(HTTP_HEADER_PRIORITY, "u=2, i, r=311860, b=9376");
+
+  auto id = sendRequest(req);
+  EXPECT_EQ(id, 0);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&]() {
+    EXPECT_CALL(*socketDriver_->getSocket(),
+                getStreamPriority(handler->txn_->getID()))
+        .WillRepeatedly(Return(quic::HTTPPriorityQueue::Priority(5, true)));
+
+    auto priority = handler->txn_->getHTTPPriority();
+    ASSERT_TRUE(priority.hasValue());
+    EXPECT_EQ(priority->requiredBps, 622000);
+    EXPECT_EQ(priority->burstBytes, 50000);
+    handler->sendReplyWithBody(200, 100);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+// Without bit 2, an update that carries only urgency and incremental keeps the
+// request's r and b.
+TEST_P(HQDownstreamSessionTestPriorityRate,
+       PriorityUpdateKeepsRateAndBurstWithoutBit2) {
+  auto req = getGetRequest();
+  req.getHeaders().add(HTTP_HEADER_PRIORITY, "u=2, i, r=311860, b=9376");
+
+  auto id = sendRequest(req);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&]() {
+    EXPECT_CALL(*socketDriver_->getSocket(),
+                getStreamPriority(handler->txn_->getID()))
+        .WillRepeatedly(Return(quic::HTTPPriorityQueue::Priority(4, true)));
+
+    hqSession_->onPriority(id, HTTPPriority(4, true));
+    auto priority = handler->txn_->getHTTPPriority();
+    ASSERT_TRUE(priority.hasValue());
+    EXPECT_EQ(priority->urgency, 4);
+    EXPECT_EQ(priority->requiredBps, 311860);
+    EXPECT_EQ(priority->burstBytes, 9376);
+    handler->sendReplyWithBody(200, 100);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+// Without bit 2, a buffered update that carries only urgency and incremental
+// keeps the request's r and b too.
+TEST_P(HQDownstreamSessionTestPriorityRate,
+       BufferedPriorityUpdateKeepsRateAndBurstWithoutBit2) {
+  hqSession_->onPriority(0, HTTPPriority(4, true));
+  auto req = getGetRequest();
+  req.getHeaders().add(HTTP_HEADER_PRIORITY, "u=2, i, r=311860, b=9376");
+
+  auto id = sendRequest(req);
+  EXPECT_EQ(id, 0);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&]() {
+    EXPECT_CALL(*socketDriver_->getSocket(),
+                getStreamPriority(handler->txn_->getID()))
+        .WillRepeatedly(Return(quic::HTTPPriorityQueue::Priority(4, true)));
 
     auto priority = handler->txn_->getHTTPPriority();
     ASSERT_TRUE(priority.hasValue());

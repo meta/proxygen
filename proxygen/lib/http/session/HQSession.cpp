@@ -146,6 +146,13 @@ uint32_t writeWTStreamPrefaceToSock(
   }
   return *res;
 }
+
+// Whether the client asked for its PRIORITY_UPDATEs to replace a stream's rate
+// and burst (priority_queue_config bit 2).
+bool updatesReplaceRateAndBurst(const quic::QuicSocket& sock) {
+  return (sock.getPeerPriorityQueueConfig().value_or(0) &
+          quic::kPriorityQueueConfigBrokerReplaceOnUpdate) != 0;
+}
 } // namespace
 
 using namespace proxygen::hq;
@@ -1734,10 +1741,17 @@ void HQSession::onPriority(quic::StreamId streamId, const HTTPPriority& pri) {
   if (!stream || !stream->hasHeaders_) {
     // We are supposed to drop the connection with HTTP_ID_ERROR if the streamId
     // points to a control stream. But why should I spend CPU looking it up?
-    priorityUpdatesBuffer_.insert(streamId, pri);
+    // A later update replaces an earlier one, so the latest applies.
+    priorityUpdatesBuffer_.set(streamId, pri);
     return;
   }
   if (enableEgressPrioritization_) {
+    // When the client asked for it, the update replaces r and b too: one that
+    // leaves them out clears them. Otherwise they stay the request's.
+    if (updatesReplaceRateAndBurst(*sock_)) {
+      stream->requiredBps_ = pri.requiredBps;
+      stream->burstBytes_ = pri.burstBytes;
+    }
     if (stream->txn_.deferPriorityUpdate(pri)) {
       stream->txn_.onPriorityChange(
           pri, PriorityEventSource::PRIORITY_UPDATE, false /* applied */);
@@ -2715,6 +2729,13 @@ void HQSession::HQStreamTransportBase::onHeadersComplete(
     if (httpPriority) {
       requiredBps_ = httpPriority->requiredBps;
       burstBytes_ = httpPriority->burstBytes;
+    }
+    // When the client asked for it, a buffered update replaces the header's r
+    // and b too.
+    if (itr != session_.priorityUpdatesBuffer_.end() &&
+        updatesReplaceRateAndBurst(*sock)) {
+      requiredBps_ = itr->second.requiredBps;
+      burstBytes_ = itr->second.burstBytes;
     }
   }
 
