@@ -27,6 +27,10 @@ class QmuxCodec {
     virtual void onTransportParameters(QxTransportParams params) noexcept = 0;
     virtual void onPing(QxPing ping) noexcept = 0;
     virtual void onPong(QxPing pong) noexcept = 0;
+
+    // QMUX's RESET_STREAM carries the stream's Final Size where the WT capsule
+    // carries the reliable size, so the reset applies at once
+    void onResetStream(WTResetStreamCapsule capsule) noexcept override;
   };
 
   explicit QmuxCodec(Callback* cb, OffsetValidator offsetValidator = nullptr);

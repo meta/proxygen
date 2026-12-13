@@ -93,7 +93,8 @@ struct WtStreamManager::Accessor {
   void stopSending(ReadHandle& rh, uint32_t err) noexcept;
   void resetStream(WriteHandle& wh,
                    uint32_t err,
-                   uint64_t reliableSize) noexcept;
+                   uint64_t reliableSize,
+                   uint64_t finalSize) noexcept;
   void onStreamWritable(WriteHandle& wh) noexcept;
   void onStreamPriority(WriteHandle& wh) noexcept;
   // invoked when write handle or read handle are done
@@ -310,8 +311,12 @@ void Accessor::stopSending(ReadHandle& rh, uint32_t err) noexcept {
 
 void Accessor::resetStream(WriteHandle& wh,
                            uint32_t err,
-                           uint64_t reliableSize) noexcept {
-  sm_.enqueueEvent(ResetStream{wh.getID(), err, reliableSize});
+                           uint64_t reliableSize,
+                           uint64_t finalSize) noexcept {
+  sm_.enqueueEvent(ResetStream{.streamId = wh.getID(),
+                               .err = err,
+                               .reliableSize = reliableSize,
+                               .finalSize = finalSize});
 }
 
 void Accessor::onStreamWritable(WriteHandle& wh) noexcept {
@@ -1086,7 +1091,12 @@ folly::Expected<folly::Unit, WriteHandle::ErrCode> WriteHandle::resetStream(
   if (state_ == WriteHandleState::Closed) { // nothing to do
     return folly::makeUnexpected(WriteHandle::ErrCode::SEND_ERROR);
   }
-  smAccessor_.resetStream(*this, error, /*reliableSize=*/0);
+  // the final size is the bytes already dequeued into stream frames; cancel
+  // drops whatever is still buffered
+  smAccessor_.resetStream(*this,
+                          error,
+                          /*reliableSize=*/0,
+                          bufferedSendData_.window().getCurrentOffset());
   // **beware cancel must be last** (`this` can be deleted immediately after)
   cancel(folly::make_exception_wrapper<WtException>(error, "tx reset_stream"));
   return folly::unit;

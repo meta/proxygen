@@ -233,11 +233,15 @@ void WtEventVisitor::operator()(
     WtStreamManager::ResetStream rst) const noexcept {
   XLOG(DBG6) << kWtEventVisitor << " rst.id=" << rst.streamId
              << "; rst.err=" << rst.err;
+  // QMUX's RESET_STREAM carries the stream's Final Size where the WT capsule
+  // carries the reliable size (RFC 9000 section 19.4)
   writeWTResetStream(
       egress,
       WTResetStreamCapsule{.streamId = rst.streamId,
                            .appProtocolErrorCode = uint32_t(rst.err),
-                           .reliableSize = rst.reliableSize},
+                           .reliableSize = protocol == FrameProtocol::QMUX
+                                               ? rst.finalSize
+                                               : rst.reliableSize},
       protocol);
 }
 

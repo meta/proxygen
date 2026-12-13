@@ -397,6 +397,22 @@ TEST(WebTransportFramerTest, SessionCapsuleWireFormat) {
   EXPECT_EQ(queue.move()->to<std::string>(), kDrain);
 }
 
+// The WT_RESET_STREAM capsule carries the reliable size as its third field.
+TEST(WebTransportFramerTest, ResetStreamCapsuleWireFormat) {
+  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
+  ASSERT_TRUE(writeWTResetStream(
+      queue,
+      WTResetStreamCapsule{.streamId = 0x1,
+                           .appProtocolErrorCode = 0x12345678,
+                           .reliableSize = 0x10},
+      FrameProtocol::WT_CAPSULE));
+  // type 0x190b4d39 as a 4-byte varint, length 6, stream id 1, 32-bit error
+  // code as a 4-byte varint, reliable size 0x10
+  constexpr std::string_view kReset{
+      "\x99\x0b\x4d\x39\x06\x01\x92\x34\x56\x78\x10", 11};
+  EXPECT_EQ(queue.move()->to<std::string>(), kReset);
+}
+
 TEST(WebTransportFramerTest, DrainWebTransportSession) {
   folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
   auto writeRes = writeDrainWebTransportSession(queue);

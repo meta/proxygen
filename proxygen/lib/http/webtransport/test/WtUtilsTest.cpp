@@ -119,19 +119,24 @@ TEST(WtEventVisitorTest, ResetStream_DefaultProtocol_MatchesWtCapsule) {
 // 2) With protocol=QMUX, WtEventVisitor's serialization for a ResetStream event
 //    must match what writeWTResetStream produces with the QMUX wire format —
 //    i.e. the protocol field is plumbed through to the underlying writer.
+//    Under QMUX the frame is QUIC's RESET_STREAM, whose third field is the
+//    stream's Final Size (RFC 9000 section 19.4), so the visitor writes the
+//    event's final size there, not its reliable size.
 TEST(WtEventVisitorTest, ResetStream_QmuxProtocol_MatchesQmuxEncoding) {
   const WtStreamManager::ResetStream event{
-      .streamId = 4, .err = 0x42, .reliableSize = 100};
+      .streamId = 4, .err = 0x42, .reliableSize = 100, .finalSize = 11};
 
   folly::IOBufQueue visitorBuf{folly::IOBufQueue::cacheChainLength()};
   WtEventVisitor{.egress = visitorBuf, .protocol = FrameProtocol::QMUX}(event);
 
+  // The capsule calls the third field reliableSize; under QMUX it carries the
+  // Final Size.
   folly::IOBufQueue directBuf{folly::IOBufQueue::cacheChainLength()};
   writeWTResetStream(
       directBuf,
       WTResetStreamCapsule{.streamId = event.streamId,
                            .appProtocolErrorCode = uint32_t(event.err),
-                           .reliableSize = event.reliableSize},
+                           .reliableSize = event.finalSize},
       FrameProtocol::QMUX);
 
   EXPECT_EQ(coalesceToString(visitorBuf), coalesceToString(directBuf));

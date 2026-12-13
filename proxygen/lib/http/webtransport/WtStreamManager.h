@@ -280,6 +280,7 @@ struct WtStreamManager {
     uint64_t streamId{0};
     uint64_t err{0};
     uint64_t reliableSize{0};
+    uint64_t finalSize{0};
   };
   /**
    * Invoke when receiving a rst_stream capsule – returns Ok if stream was

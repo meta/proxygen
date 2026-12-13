@@ -72,6 +72,9 @@ class WireCallback : public QmuxCodec::Callback {
   void onStream(WTStreamCapsule c) noexcept override {
     streams.push_back(std::move(c));
   }
+  void onResetStream(WTResetStreamCapsule c) noexcept override {
+    resetStreams.push_back(std::move(c));
+  }
   void onDatagram(DatagramCapsule c) noexcept override {
     datagrams.push_back(std::move(c));
   }
@@ -92,6 +95,7 @@ class WireCallback : public QmuxCodec::Callback {
   }
 
   std::vector<WTStreamCapsule> streams;
+  std::vector<WTResetStreamCapsule> resetStreams;
   std::vector<DatagramCapsule> datagrams;
   std::vector<QxConnectionClose> connectionCloses;
   std::vector<QxTransportParams> transportParams;
@@ -987,6 +991,87 @@ TEST_F(QmuxSessionTest, CloseSession_CancelsQueuedByteEvent) {
   ASSERT_EQ(byteEventCb.canceledEvents.size(), 1);
   EXPECT_EQ(byteEventCb.canceledEvents[0].first, streamId);
   EXPECT_EQ(byteEventCb.canceledEvents[0].second, payload.size() - 1);
+}
+
+// 12) A RESET_STREAM written after part of the stream went out carries the
+//     bytes already written in STREAM frames as its Final Size (RFC 9000
+//     section 19.4). Bytes still buffered when the reset is queued are dropped:
+//     they do not count and never reach the wire.
+TEST_F(QmuxSessionTest, ResetStream_AfterSentBytes_CarriesFinalSize) {
+  auto created = session_->createBidiStream();
+  ASSERT_TRUE(created.hasValue());
+  auto* writeHandle = created.value().writeHandle;
+  const auto streamId = writeHandle->getID();
+
+  const std::string sent = "hello world";
+  ASSERT_TRUE(writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer(sent), /*fin=*/false, nullptr)
+                  .hasValue());
+  drain();
+  // Buffered behind the bytes already written, and not written before the
+  // reset.
+  ASSERT_TRUE(writeHandle
+                  ->writeStreamData(
+                      folly::IOBuf::copyBuffer("extra"), /*fin=*/false, nullptr)
+                  .hasValue());
+  // The write handle may be gone once the reset returns.
+  ASSERT_TRUE(writeHandle->resetStream(/*error=*/1).hasValue());
+  drain();
+  parseWrites();
+
+  EXPECT_TRUE(wire_.cb.connectionErrors.empty());
+  ASSERT_EQ(wire_.cb.resetStreams.size(), 1);
+  const auto& reset = wire_.cb.resetStreams[0];
+  EXPECT_EQ(reset.streamId, streamId);
+  EXPECT_EQ(reset.appProtocolErrorCode, uint32_t{1});
+  // The codec stores RESET_STREAM's third field in reliableSize. Under QMUX
+  // that field is the stream's Final Size: the bytes already sent.
+  EXPECT_EQ(reset.reliableSize, uint64_t{sent.size()});
+
+  std::string observed;
+  for (const auto& stream : wire_.cb.streams) {
+    if (stream.streamId != streamId || !stream.streamData) {
+      continue;
+    }
+    observed.append(stream.streamData->cloneCoalescedAsValue()
+                        .moveToFbString()
+                        .toStdString());
+  }
+  EXPECT_EQ(observed, sent);
+}
+
+// 13) A peer's RESET_STREAM carries the stream's Final Size, not a reliable
+//     size, so it applies at once: bytes the application has not read yet are
+//     not delivered after it.
+TEST_F(QmuxSessionTest, PeerResetStream_AppliesAtOnce) {
+  feedFromPeer(streamRecord(kPeerBidiId, "hello world", /*fin=*/false));
+  ASSERT_EQ(handler_->newBidiStreamIds, std::vector<uint64_t>{kPeerBidiId});
+
+  folly::IOBufQueue frames{folly::IOBufQueue::cacheChainLength()};
+  // The Final Size is the 11 bytes the peer sent.
+  writeWTResetStream(frames,
+                     WTResetStreamCapsule{.streamId = kPeerBidiId,
+                                          .appProtocolErrorCode = 1,
+                                          .reliableSize = 11},
+                     FrameProtocol::QMUX);
+  feedFromPeer(wrapInRecord(frames));
+
+  auto read = session_->readStreamData(kPeerBidiId);
+  if (read.hasError()) {
+    // The reset ended the stream, so it has no read handle left.
+    return;
+  }
+  auto& future = read.value();
+  ASSERT_TRUE(future.isReady())
+      << "the read neither failed nor resolved after the reset";
+  if (future.hasValue()) {
+    const auto& data = future.value().data;
+    FAIL() << "the read delivered \""
+           << (data ? data->to<std::string>() : std::string{})
+           << "\" after a reset whose final size is every byte sent";
+  }
+  EXPECT_TRUE(future.hasException());
 }
 
 TEST_F(QmuxSessionTest, IdleTimer_NotArmedWhenEffectiveTimeoutZero) {

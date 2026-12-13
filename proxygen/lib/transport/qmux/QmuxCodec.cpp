@@ -8,6 +8,7 @@
 
 #include <proxygen/lib/transport/qmux/QmuxCodec.h>
 
+#include <folly/logging/xlog.h>
 #include <quic/folly_utils/Utils.h>
 
 #define QMUX_REPORT_AND_RETURN(errCode)        \
@@ -18,6 +19,16 @@
   } while (0)
 
 namespace proxygen::qmux {
+
+void QmuxCodec::Callback::onResetStream(WTResetStreamCapsule capsule) noexcept {
+  XLOG(DBG6) << __func__ << "; id=" << capsule.streamId
+             << "; err=" << capsule.appProtocolErrorCode
+             << "; finalSize=" << capsule.reliableSize;
+  sm_.onResetStream(
+      detail::WtStreamManager::ResetStream{.streamId = capsule.streamId,
+                                           .err = capsule.appProtocolErrorCode,
+                                           .reliableSize = 0});
+}
 
 QmuxCodec::QmuxCodec(Callback* cb, OffsetValidator offsetValidator)
     : callback_(cb), offsetValidator_(std::move(offsetValidator)) {
