@@ -1009,7 +1009,6 @@ TEST_F(QuicWtSessionTest, StopSendingUnreadLeavesReleaseToQuic) {
   ASSERT_NE(readHandle, nullptr);
 
   EXPECT_CALL(*sock, releaseManualReadFlowControl(_, _)).Times(0);
-  EXPECT_CALL(*sock, stopSending(2, WT_ERROR_1));
   readHandle->stopSending(WT_ERROR_1);
   eventBase_.loopOnce();
 }

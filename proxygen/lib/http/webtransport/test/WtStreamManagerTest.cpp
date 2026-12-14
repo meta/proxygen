@@ -713,7 +713,7 @@ TEST_F(WtStreamManagerTest, StopSendingResetStreamTest) {
 }
 
 TEST_F(WtStreamManagerTest, StopSendingTest) {
-  config.selfMaxStreamsUni = 5;
+  config.selfMaxStreamsUni = 8;
   reinit(config);
   constexpr auto kBufLen = 65'535;
 
@@ -723,6 +723,10 @@ TEST_F(WtStreamManagerTest, StopSendingTest) {
     // control)
     auto* uni = CHECK_NOTNULL(streamManager->getOrCreateIngressHandle(0x03));
     uni->stopSending(0x00);
+
+    // read after stop sending fails immediately
+    auto read = uni->readStreamData();
+    EXPECT_TRUE(read.isReady() && read.hasException());
 
     // validate StopSending event is enqueued
     EXPECT_TRUE(std::exchange(egressCb.evAvail_, false));
@@ -772,6 +776,19 @@ TEST_F(WtStreamManagerTest, StopSendingTest) {
     EXPECT_EQ(events.size(), 1);
     EXPECT_TRUE(std::holds_alternative<MaxConnData>(events[0]));
     // stream now deallocated
+    EXPECT_FALSE(streamManager->hasStreams());
+  }
+
+  {
+    // StopSending when ingress fin already buffered releases conn fc & deallocs
+    auto* uni = CHECK_NOTNULL(streamManager->getOrCreateIngressHandle(0x0b));
+    streamManager->enqueue(*uni, {.data = makeBuf(kBufLen), .fin = true});
+    uni->stopSending(0x00);
+
+    auto events = streamManager->moveEvents();
+    EXPECT_EQ(events.size(), 1);
+    EXPECT_TRUE(std::holds_alternative<MaxConnData>(events[0]));
+    // dealloc'd on stop sending
     EXPECT_FALSE(streamManager->hasStreams());
   }
 }

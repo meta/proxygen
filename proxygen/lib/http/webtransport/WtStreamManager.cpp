@@ -297,7 +297,7 @@ void Accessor::maybeGrantFc(ReadHandle* rh, uint64_t bytesRead) noexcept {
   bool issueFc =
       (connRecv.getMaxOffset() - sm_.connBytesRead_) <= (initConnRecvFc / 2);
   XLOG(DBG6) << __func__ << "; connMaxOffset=" << connRecv.getMaxOffset()
-             << "; connBytesRead_" << sm_.connBytesRead_
+             << "; connBytesRead=" << sm_.connBytesRead_
              << "; issue=" << issueFc;
   if (issueFc) {
     connRecv.grant(connRecv.getCurrentOffset() + initConnRecvFc);
@@ -944,7 +944,7 @@ ReadHandle::ReadHandle(uint64_t id, uint64_t initRecvWnd, Accessor acc) noexcept
 
 folly::SemiFuture<StreamData> ReadHandle::readStreamData() {
   XLOG_IF(FATAL, promise_.valid()) << "one pending read at a time";
-  if (state_ == ReadHandleState::Closed) { // nothing to do
+  if (state_ >= ReadHandleState::HalfClosed) { // nothing to do
     return ex_ ? ex_ : makeWtException(kInternalWtErr, "closed");
   }
   if (!ingress_.chain.empty() || ingress_.fin) {
@@ -975,9 +975,15 @@ folly::Expected<folly::Unit, ReadHandle::ErrCode> ReadHandle::stopSending(
     return folly::makeUnexpected(ReadHandle::ErrCode::SEND_ERROR);
   }
   state_ = ReadHandleState::HalfClosed;
-  smAccessor_.stopSending(*this, error);
   if (auto p = resetPromise(); p.valid()) { // resolve pending read with ex
     p.setException(makeWtException(kInternalWtErr, "tx stop_sending"));
+  }
+  if (ingress_.fin) { // peer done sending; release conn-fc & dealloc
+    const auto len = ingress_.chain.computeChainDataLength();
+    smAccessor_.maybeGrantFc(/*rh=*/nullptr, len);
+    finish(/*done=*/true); // may delete this
+  } else {
+    smAccessor_.stopSending(*this, error);
   }
   return folly::unit;
 }
