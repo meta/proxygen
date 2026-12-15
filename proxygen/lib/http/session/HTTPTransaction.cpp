@@ -40,6 +40,7 @@ using IngressSmEvent = proxygen::HTTPTransactionIngressSM::Event;
 using EgressSmState = proxygen::HTTPTransactionEgressSM::State;
 using IngressSmState = proxygen::HTTPTransactionIngressSM::State;
 using TxnBytesEvent = HTTPTransactionObserverInterface::TxnBytesEvent;
+using TxnAbortEvent = HTTPTransactionObserverInterface::TxnAbortEvent;
 
 using namespace proxygen;
 HTTPException stateMachineError(HTTPException::Direction dir, std::string msg) {
@@ -63,6 +64,89 @@ auto tryParseContentLength(const std::string& cl, const HTTPTransaction& txn) {
       << "Invalid content-length: " << cl << ", ex=" << int(tryCl.error())
       << " " << txn;
   return tryCl;
+}
+
+// Who ended a transaction, judged from the error that ended it. Sessions
+// report peer aborts first through `onPeerAbort()`, which also names the half
+// of the stream the peer ended.
+TxnAbortEvent::Initiator getAbortInitiator(const HTTPException& error) {
+  switch (error.getProxygenError()) {
+    case kErrorStreamAbort:
+    case kErrorStreamUnacknowledged:
+      return TxnAbortEvent::Initiator::PEER;
+    case kErrorTimeout:
+    case kErrorWriteTimeout:
+      return TxnAbortEvent::Initiator::LOCAL;
+    case kErrorNone:
+    case kErrorMessage:
+    case kErrorConnect:
+    case kErrorConnectTimeout:
+    case kErrorRead:
+    case kErrorWrite:
+    case kErrorHandshake:
+    case kErrorNoServer:
+    case kErrorMaxRedirects:
+    case kErrorInvalidRedirect:
+    case kErrorResponseAction:
+    case kErrorMaxConnects:
+    case kErrorDropped:
+    case kErrorConnection:
+    case kErrorConnectionReset:
+    case kErrorParseHeader:
+    case kErrorParseBody:
+    case kErrorEOF:
+    case kErrorClientRenegotiation:
+    case kErrorUnknown:
+    case kErrorBadDecompress:
+    case kErrorSSL:
+    case kErrorAddressPrivate:
+    case kErrorHeaderContentValidation:
+    case kErrorDNSResolutionErr:
+    case kErrorDNSNoResults:
+    case kErrorMalformedInput:
+    case kErrorUnsupportedExpectation:
+    case kErrorMethodNotSupported:
+    case kErrorUnsupportedScheme:
+    case kErrorShutdown:
+    case kErrorIngressStateTransition:
+    case kErrorClientSilent:
+    case kErrorCanceled:
+    case kErrorParseResponse:
+    case kErrorConnRefused:
+    case kErrorDNSOtherServer:
+    case kErrorDNSOtherClient:
+    case kErrorDNSOtherCancelled:
+    case kErrorDNSshutdown:
+    case kErrorDNSgetaddrinfo:
+    case kErrorDNSthreadpool:
+    case kErrorDNSunimplemented:
+    case kErrorNetwork:
+    case kErrorConfiguration:
+    case kErrorEarlyDataRejected:
+    case kErrorEarlyDataFailed:
+    case kErrorAuthRequired:
+    case kErrorUnauthorized:
+    case kErrorEgressEOMSeenOnParentStream:
+    case kErrorTransportIsDraining:
+    case kErrorParentStreamNotExist:
+    case kErrorCreatingStream:
+    case kErrorPushNotSupported:
+    case kErrorMaxConcurrentOutgoingStreamLimitReached:
+    case kErrorBadSocket:
+    case kErrorDuplicatedStreamId:
+    case kErrorClientTransactionGone:
+    case kErrorNetworkSwitch:
+    case kErrorForbidden:
+    case kErrorInternalError:
+    case kErrorNewVersionNegotiated:
+    case kErrorMax:
+      break;
+  }
+  // A codec or HTTP status code marks a protocol error this endpoint
+  // detected and aborts for; anything else is the connection failing.
+  return error.hasCodecStatusCode() || error.hasHttpStatusCode()
+             ? TxnAbortEvent::Initiator::LOCAL
+             : TxnAbortEvent::Initiator::CONNECTION;
 }
 
 } // namespace
@@ -681,20 +765,58 @@ void HTTPTransaction::abortAndDeliverError(ErrorCode codecError,
   onError(ex);
 }
 
-void HTTPTransaction::onError(const HTTPException& error) {
+bool HTTPTransaction::shouldDeferIngressError(
+    const HTTPException& error) const {
   /**
    * Defer ingress RST_STREAM w/ NO_ERROR if ingress EOM is queued. Downstream
    * may send full response prior to upstream sending entire request.
    */
-  if (isUpstream() && error.hasCodecStatusCode() &&
-      error.getCodecStatusCode() == ErrorCode::NO_ERROR &&
-      isIngressEOMQueued()) {
+  return isUpstream() && error.hasCodecStatusCode() &&
+         error.getCodecStatusCode() == ErrorCode::NO_ERROR &&
+         isIngressEOMQueued();
+}
+
+void HTTPTransaction::onError(const HTTPException& error) {
+  if (shouldDeferIngressError(error)) {
     checkCreateDeferredIngress();
     deferredIngress_->emplace(id_, std::make_unique<HTTPException>(error));
     return;
   }
 
   processIngressError(error);
+}
+
+bool HTTPTransaction::isPeerStopAfterResponse(
+    const HTTPException& error) const {
+  /**
+   * Having sent its whole response, a server may stop the rest of the request
+   * with NO_ERROR (RFC 9113 Section 8.1, RFC 9114 Section 4.1). Like a local
+   * NO_ERROR abort, that ends nothing abnormally.
+   */
+  return isUpstream() && error.getProxygenError() == kErrorStreamAbort &&
+         error.hasCodecStatusCode() &&
+         error.getCodecStatusCode() == ErrorCode::NO_ERROR &&
+         isIngressEOMSeen();
+}
+
+void HTTPTransaction::onPeerAbort(HTTPException::Direction direction,
+                                  const HTTPException& error) {
+  if (isPeerStopAfterResponse(error)) {
+    return;
+  }
+  emitAbortEvent(TxnAbortEvent::Initiator::PEER, direction, error);
+}
+
+void HTTPTransaction::onConnectionAbort(const HTTPException& error) {
+  emitAbortEvent(TxnAbortEvent::Initiator::CONNECTION,
+                 HTTPException::Direction::INGRESS_AND_EGRESS,
+                 error);
+}
+
+void HTTPTransaction::onLocalAbort(const HTTPException& error) {
+  emitAbortEvent(TxnAbortEvent::Initiator::LOCAL,
+                 HTTPException::Direction::INGRESS_AND_EGRESS,
+                 error);
 }
 
 void HTTPTransaction::processIngressError(const HTTPException& error) {
@@ -712,6 +834,21 @@ void HTTPTransaction::processIngressError(const HTTPException& error) {
   const bool wasIngressComplete = isIngressComplete();
   bool notify = (handler_);
   HTTPException::Direction direction = error.getDirection();
+
+  // An ingress error after the whole request arrived ends the transaction
+  // only while egress waits on a window update that cannot come; otherwise
+  // it is ignored below. Errors after egress completed are reported: egress
+  // completes when the EOM is handed to the session, before it is delivered.
+  const bool ingressErrorAfterEOM =
+      direction == HTTPException::Direction::INGRESS && isIngressEOMSeen();
+  if ((!ingressErrorAfterEOM || isExpectingWindowUpdate()) &&
+      !isPeerStopAfterResponse(error)) {
+    emitAbortEvent(getAbortInitiator(error),
+                   ingressErrorAfterEOM
+                       ? HTTPException::Direction::INGRESS_AND_EGRESS
+                       : direction,
+                   error);
+  }
 
   if (direction == HTTPException::Direction::INGRESS && isIngressEOMSeen() &&
       isExpectingWindowUpdate()) {
@@ -1547,6 +1684,16 @@ size_t HTTPTransaction::sendAbortImpl(ErrorCode statusCode) {
   }
   VLOG(4) << "aborting transaction " << *this;
   aborted_ = true;
+  // NO_ERROR is sent only once the response's EOM is queued or flushed, to
+  // stop the request; that ends nothing abnormally, and a later cancel of the
+  // response's delivery is still reported.
+  if (statusCode != ErrorCode::NO_ERROR) {
+    emitAbortEvent(TxnAbortEvent::Initiator::LOCAL,
+                   HTTPException::Direction::INGRESS_AND_EGRESS,
+                   kErrorNone,
+                   statusCode,
+                   folly::none);
+  }
   size_t nbytes = transport_.sendAbort(this, statusCode);
   if (transportCallback_) {
     HTTPHeaderSize size;
@@ -2135,6 +2282,52 @@ void HTTPTransaction::emitBytesEvent(const TxnBytesEvent& event) {
       [&event](auto observer, auto observed) {
         observer->onBytesEvent(observed, event);
       });
+}
+
+void HTTPTransaction::emitAbortEvent(
+    TxnAbortEvent::Initiator initiator,
+    HTTPException::Direction direction,
+    ProxygenError proxygenError,
+    folly::Optional<ErrorCode> codecError,
+    folly::Optional<HTTP3::ErrorCode> http3Error) {
+  if (abortEventEmitted_ ||
+      !txnObserverContainer_.hasObserversForEvent<
+          HTTPTransactionObserverInterface::Events::TxnAbort>()) {
+    return;
+  }
+  abortEventEmitted_ = true;
+  const auto now = proxygen::SteadyClock::now();
+  auto builder = TxnAbortEvent::Builder()
+                     .setTimestamp(now)
+                     .setInitiator(initiator)
+                     .setDirection(direction)
+                     .setProxygenError(proxygenError);
+  if (codecError.has_value()) {
+    builder.setCodecError(*codecError);
+  }
+  if (http3Error.has_value()) {
+    builder.setHttp3Error(*http3Error);
+  }
+  const auto event = std::move(builder).build();
+  txnObserverContainer_.invokeInterfaceMethod<
+      HTTPTransactionObserverInterface::Events::TxnAbort>(
+      [&event](auto observer, auto observed) {
+        observer->onAbortEvent(observed, event);
+      });
+}
+
+void HTTPTransaction::emitAbortEvent(TxnAbortEvent::Initiator initiator,
+                                     HTTPException::Direction direction,
+                                     const HTTPException& error) {
+  emitAbortEvent(initiator,
+                 direction,
+                 error.getProxygenError(),
+                 error.hasCodecStatusCode()
+                     ? folly::make_optional(error.getCodecStatusCode())
+                     : folly::none,
+                 error.hasHttp3ErrorCode()
+                     ? folly::make_optional(error.getHttp3ErrorCode())
+                     : folly::none);
 }
 
 } // namespace proxygen

@@ -916,6 +916,29 @@ class HTTPTransaction
   void onError(const HTTPException& error);
 
   /**
+   * Invoked by the session when the peer aborts this transaction's stream,
+   * before the session delivers the resulting error through `onError()`.
+   * Reports the abort to `TxnAbort` observers, with `direction` the half of
+   * the stream the peer ended (see `TxnAbortEvent::direction`). It does not
+   * change the transaction's state.
+   */
+  void onPeerAbort(HTTPException::Direction direction,
+                   const HTTPException& error);
+
+  /**
+   * Like `onPeerAbort()`, for an error that comes from the connection closing
+   * or failing under the transaction rather than from the transaction's own
+   * stream.
+   */
+  void onConnectionAbort(const HTTPException& error);
+
+  /**
+   * Like `onPeerAbort()`, for an error this endpoint detected on the
+   * transaction's stream, such as a failed write, that ends both halves of it.
+   */
+  void onLocalAbort(const HTTPException& error);
+
+  /**
    * Invoked by the session when a GOAWAY frame is received.
    * TODO: we may consider exposing the additional debug data here in the
    * future.
@@ -1800,6 +1823,24 @@ class HTTPTransaction
   void emitBytesEvent(
       const HTTPTransactionObserverInterface::TxnBytesEvent& event);
 
+  // Whether `onError()` defers this error until the queued ingress EOM is
+  // delivered.
+  [[nodiscard]] bool shouldDeferIngressError(const HTTPException& error) const;
+  [[nodiscard]] bool isPeerStopAfterResponse(const HTTPException& error) const;
+
+  // Reports the transaction's first abnormal end to `TxnAbort` observers;
+  // later calls, and calls with no such observer, do nothing.
+  void emitAbortEvent(
+      HTTPTransactionObserverInterface::TxnAbortEvent::Initiator initiator,
+      HTTPException::Direction direction,
+      ProxygenError proxygenError,
+      folly::Optional<ErrorCode> codecError,
+      folly::Optional<HTTP3::ErrorCode> http3Error);
+  void emitAbortEvent(
+      HTTPTransactionObserverInterface::TxnAbortEvent::Initiator initiator,
+      HTTPException::Direction direction,
+      const HTTPException& error);
+
   class RateLimitCallback : public folly::HHWheelTimer::Callback {
    public:
     explicit RateLimitCallback(HTTPTransaction& txn) : txn_(txn) {
@@ -1987,6 +2028,8 @@ class HTTPTransaction
   bool enableLastByteFlushedTracking_ : 1;
   bool wtConnectStream_ : 1;
   bool connectUdpStream_ : 1 = false;
+  // Whether `TxnAbort` observers were told how the transaction ended.
+  bool abortEventEmitted_ : 1 = false;
 
   // Prevents the application from calling skipBodyTo() before egress
   // headers have been delivered.

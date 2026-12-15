@@ -623,3 +623,201 @@ TEST_F(HTTPTransactionObservabilityTest,
   txn_->removeObserver(observer.get());
   txn_->setTransportCallback(nullptr);
 }
+
+TEST_F(HTTPTransactionObservabilityTest,
+       AbortFallbackReportsLocalForCodecError) {
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnAbort)
+          .build());
+  HTTPException ex(HTTPException::Direction::INGRESS_AND_EGRESS, "codec error");
+  ex.setCodecStatusCode(ErrorCode::PROTOCOL_ERROR);
+
+  EXPECT_CALL(
+      *observer,
+      onAbortEvent(
+          Eq(txn_->getObserverAccessor()),
+          AllOf(
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::initiator,
+                    HTTPTransactionObserverInterface::TxnAbortEvent::Initiator::
+                        LOCAL),
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::direction,
+                    HTTPException::Direction::INGRESS_AND_EGRESS),
+              Field(
+                  &HTTPTransactionObserverInterface::TxnAbortEvent::codecError,
+                  Optional(Eq(ErrorCode::PROTOCOL_ERROR))))));
+  EXPECT_CALL(transport_, sendAbort(txn_.get(), ErrorCode::PROTOCOL_ERROR));
+  EXPECT_CALL(transport_, detach(txn_.get())).WillOnce([this] {
+    txn_.reset();
+  });
+  EXPECT_CALL(*observer, destroyed(Eq(txn_->getObserverAccessor()), _));
+  txn_->onError(ex);
+}
+
+TEST_F(HTTPTransactionObservabilityTest,
+       AbortFallbackReportsLocalForHttpStatusError) {
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnAbort)
+          .build());
+  HTTPException ex(HTTPException::Direction::INGRESS, "bad request");
+  ex.setHttpStatusCode(400);
+
+  EXPECT_CALL(
+      *observer,
+      onAbortEvent(
+          Eq(txn_->getObserverAccessor()),
+          AllOf(
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::initiator,
+                    HTTPTransactionObserverInterface::TxnAbortEvent::Initiator::
+                        LOCAL),
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::direction,
+                    HTTPException::Direction::INGRESS))));
+  txn_->onError(ex);
+
+  EXPECT_CALL(*observer, detached(Eq(txn_->getObserverAccessor())));
+  txn_->removeObserver(observer.get());
+}
+
+TEST_F(HTTPTransactionObservabilityTest,
+       AbortFallbackReportsPeerForStreamUnacknowledged) {
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnAbort)
+          .build());
+  HTTPException ex(HTTPException::Direction::INGRESS_AND_EGRESS, "goaway");
+  ex.setProxygenError(kErrorStreamUnacknowledged);
+
+  EXPECT_CALL(
+      *observer,
+      onAbortEvent(
+          Eq(txn_->getObserverAccessor()),
+          AllOf(
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::initiator,
+                    HTTPTransactionObserverInterface::TxnAbortEvent::Initiator::
+                        PEER),
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::
+                        proxygenError,
+                    kErrorStreamUnacknowledged))));
+  EXPECT_CALL(transport_, detach(txn_.get())).WillOnce([this] {
+    txn_.reset();
+  });
+  EXPECT_CALL(*observer, destroyed(Eq(txn_->getObserverAccessor()), _));
+  txn_->onError(ex);
+}
+
+namespace {
+class NoopHTTPTransactionHandler : public HTTPTransactionHandler {
+ public:
+  void setTransaction(HTTPTransaction*) noexcept override {
+  }
+  void detachTransaction() noexcept override {
+  }
+  void onHeadersComplete(std::unique_ptr<HTTPMessage>) noexcept override {
+  }
+  void onBody(std::unique_ptr<folly::IOBuf>) noexcept override {
+  }
+  void onTrailers(std::unique_ptr<HTTPHeaders>) noexcept override {
+  }
+  void onEOM() noexcept override {
+  }
+  void onUpgrade(UpgradeProtocol) noexcept override {
+  }
+  void onError(const HTTPException&) noexcept override {
+  }
+  void onEgressPaused() noexcept override {
+  }
+  void onEgressResumed() noexcept override {
+  }
+};
+} // namespace
+
+TEST_F(HTTPTransactionObservabilityTest,
+       AbortFallbackIgnoresIngressErrorAfterEOMWithoutWindowWait) {
+  NoopHTTPTransactionHandler handler;
+  txn_->setHandler(&handler);
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnAbort)
+          .build());
+  auto req = std::make_unique<HTTPMessage>();
+  req->setMethod(HTTPMethod::GET);
+  req->setURL("/");
+  txn_->onIngressHeadersComplete(std::move(req));
+  txn_->onIngressEOM();
+
+  HTTPException ex(HTTPException::Direction::INGRESS, "late ingress error");
+  ex.setProxygenError(kErrorTimeout);
+  EXPECT_CALL(*observer, onAbortEvent(_, _)).Times(0);
+  txn_->onError(ex);
+
+  EXPECT_CALL(*observer, detached(Eq(txn_->getObserverAccessor())));
+  txn_->removeObserver(observer.get());
+  txn_->setHandler(nullptr);
+}
+
+TEST_F(HTTPTransactionObservabilityTest,
+       AbortFallbackConvertsIngressErrorAfterEOMWhileExpectingWindowUpdate) {
+  // Replace txn_ with a flow-controlled transaction with a 100-byte send
+  // window so egress blocks waiting for a window update.
+  EXPECT_CALL(transport_, detach(txn_.get()));
+  EXPECT_CALL(transport_, sendAbort(txn_.get(), _));
+  txn_->sendAbort();
+  txn_ = std::make_unique<HTTPTransaction>(TransportDirection::DOWNSTREAM,
+                                           HTTPCodec::StreamID(3),
+                                           0,
+                                           transport_,
+                                           txnEgressQueue_,
+                                           &evb_.timer(),
+                                           folly::none,
+                                           nullptr,
+                                           true /* useFlowControl */,
+                                           65536 /* receiveInitialWindowSize */,
+                                           100 /* sendInitialWindowSize */);
+
+  NoopHTTPTransactionHandler handler;
+  txn_->setHandler(&handler);
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnAbort)
+          .build());
+  auto req = std::make_unique<HTTPMessage>();
+  req->setMethod(HTTPMethod::GET);
+  req->setURL("/");
+  txn_->onIngressHeadersComplete(std::move(req));
+  txn_->onIngressEOM();
+
+  HTTPMessage resp;
+  resp.setStatusCode(200);
+  EXPECT_CALL(transport_, sendHeaders(txn_.get(), _, _, false));
+  txn_->sendHeaders(resp);
+  EXPECT_CALL(transport_, notifyEgressBodyBuffered(_)).Times(AtLeast(1));
+  EXPECT_CALL(transport_, notifyPendingEgress()).Times(AtLeast(1));
+  txn_->sendBody(folly::IOBuf::copyBuffer(std::string(150, 'a')));
+  EXPECT_CALL(transport_, sendBody(txn_.get(), _, false, false))
+      .WillOnce(Return(
+          HTTPTransaction::Transport::SendBodyResult{.encodedSize = 100}));
+  txn_->onWriteReady(100, 1.0);
+
+  HTTPException ex(HTTPException::Direction::INGRESS, "ingress eof");
+  ex.setProxygenError(kErrorEOF);
+  EXPECT_CALL(
+      *observer,
+      onAbortEvent(
+          Eq(txn_->getObserverAccessor()),
+          AllOf(
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::initiator,
+                    HTTPTransactionObserverInterface::TxnAbortEvent::Initiator::
+                        CONNECTION),
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::direction,
+                    HTTPException::Direction::INGRESS_AND_EGRESS),
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::
+                        proxygenError,
+                    kErrorEOF))));
+  EXPECT_CALL(transport_, sendAbort(txn_.get(), ErrorCode::FLOW_CONTROL_ERROR));
+  EXPECT_CALL(transport_, detach(txn_.get())).WillOnce([this] {
+    txn_.reset();
+  });
+  EXPECT_CALL(*observer, destroyed(Eq(txn_->getObserverAccessor()), _));
+  txn_->onError(ex);
+}
