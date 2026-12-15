@@ -180,7 +180,7 @@ class CountingRequestData : public folly::RequestData {
       : counters_(std::move(counters)) {
   }
 
-  bool hasCallback() override {
+  bool hasCallback() noexcept override {
     return true;
   }
   void onSet() override {
