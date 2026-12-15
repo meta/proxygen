@@ -1199,13 +1199,19 @@ void HTTPTransaction::sendHeadersWithOptionalEOM(const HTTPMessage& headers,
   folly::Optional<TimePoint> bytesGeneratedTimestamp;
   if (hasBytesObservers) {
     bytesGeneratedTimestamp = SteadyClock::now();
-    const auto e =
+    auto builder =
         TxnBytesEvent::Builder()
             .setTimestamp(*bytesGeneratedTimestamp)
             .setType(TxnBytesEvent::Type::HEADER_BYTES_GENERATED)
             .setNumBytes(size.compressed ? size.compressed : size.uncompressed)
-            .setHeaders(headers)
-            .build();
+            .setHeaders(headers);
+    // HPACK accumulates `compressedBlock` over the connection, so only a block
+    // within the message's own compressed size is the message's.
+    if (size.compressed > 0 && size.compressedBlock > 0 &&
+        size.compressedBlock <= size.compressed) {
+      builder.setNumHeaderBlockBytes(size.compressedBlock);
+    }
+    const auto e = std::move(builder).build();
     emitBytesEvent(e);
   }
   updateEgressCompressionInfo(transport_.getCodec().getCompressionInfo());
@@ -1213,6 +1219,10 @@ void HTTPTransaction::sendHeadersWithOptionalEOM(const HTTPMessage& headers,
     if (!validateEgressStateTransition(EgressSmEvent::sendEOM)) {
       return;
     }
+    emitEgressSupplyEvent(HTTPTransactionObserverInterface::
+                              TxnEgressSupplyEvent::Type::EOM_SUPPLIED,
+                          folly::none,
+                          bytesGeneratedTimestamp);
     // trailers are supported in this case:
     // trailers are for chunked encoding-transfer of a body
     if (transportCallback_) {
@@ -1282,6 +1292,11 @@ void HTTPTransaction::sendBody(std::unique_ptr<folly::IOBuf> body) {
     }
     deferredEgressBody_.append(std::move(body));
     transport_.notifyEgressBodyBuffered(bodyLen);
+    if (bodyLen > 0) {
+      emitEgressSupplyEvent(HTTPTransactionObserverInterface::
+                                TxnEgressSupplyEvent::Type::BODY_SUPPLIED,
+                            bodyLen);
+    }
   }
   notifyTransportPendingEgress();
 }
@@ -1585,6 +1600,8 @@ void HTTPTransaction::sendEOM() {
   if (!validateEgressStateTransition(EgressSmEvent::sendEOM)) {
     return;
   }
+  emitEgressSupplyEvent(HTTPTransactionObserverInterface::TxnEgressSupplyEvent::
+                            Type::EOM_SUPPLIED);
   if (expectedResponseLength_ && actualResponseLength_ &&
       (*expectedResponseLength_ != *actualResponseLength_)) {
     if (stats_) {
@@ -2328,6 +2345,30 @@ void HTTPTransaction::emitAbortEvent(TxnAbortEvent::Initiator initiator,
                  error.hasHttp3ErrorCode()
                      ? folly::make_optional(error.getHttp3ErrorCode())
                      : folly::none);
+}
+
+void HTTPTransaction::emitEgressSupplyEvent(
+    HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Type type,
+    folly::Optional<uint64_t> maybeBodyBytes,
+    folly::Optional<TimePoint> maybeTimestamp) {
+  if (!txnObserverContainer_.hasObserversForEvent<
+          HTTPTransactionObserverInterface::Events::TxnEgressSupply>()) {
+    return;
+  }
+  const auto timestamp = maybeTimestamp.value_or(proxygen::SteadyClock::now());
+  auto builder =
+      HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder()
+          .setTimestamp(timestamp)
+          .setType(type);
+  if (maybeBodyBytes.has_value()) {
+    builder.setBodyBytes(*maybeBodyBytes);
+  }
+  const auto event = std::move(builder).build();
+  txnObserverContainer_.invokeInterfaceMethod<
+      HTTPTransactionObserverInterface::Events::TxnEgressSupply>(
+      [&event](auto observer, auto observed) {
+        observer->onEgressSupplyEvent(observed, event);
+      });
 }
 
 } // namespace proxygen

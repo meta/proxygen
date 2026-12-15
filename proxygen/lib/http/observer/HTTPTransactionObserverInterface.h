@@ -29,6 +29,7 @@ class HTTPTransactionObserverInterface {
     TxnBytes = 1,
     TxnPriority = 2,
     TxnAbort = 3,
+    TxnEgressSupply = 4,
   };
 
   struct TxnBytesEvent {
@@ -105,6 +106,12 @@ class HTTPTransactionObserverInterface {
     // their own are an event with zero body bytes.
     const folly::Optional<size_t> maybeNumBytes;
     const folly::Optional<size_t> maybeNumBodyBytes;
+    // For HEADER_BYTES_GENERATED from a codec that compresses headers, the
+    // encoded header block alone: `maybeNumBytes` counts it together with any
+    // bytes the encoder wrote elsewhere, such as on the HTTP/3 QPACK encoder
+    // stream. Unset when the codec reports no block size of the message's
+    // own, as for HTTP/1.x and for HTTP/2 messages after a connection's first.
+    const folly::Optional<size_t> maybeNumHeaderBlockBytes;
     const folly::Optional<std::reference_wrapper<const HTTPMessage>>
         maybeHeadersRef;
     const folly::Optional<BodyByteStreamRange> maybeBodyByteStreamRange;
@@ -123,6 +130,7 @@ class HTTPTransactionObserverInterface {
       Type type;
       size_t numBytes;
       folly::Optional<size_t> numBodyBytes;
+      folly::Optional<size_t> numHeaderBlockBytes;
       folly::Optional<std::reference_wrapper<const HTTPMessage>>
           maybeHeadersRef;
       folly::Optional<BodyByteStreamRange> maybeBodyByteStreamRange;
@@ -135,6 +143,7 @@ class HTTPTransactionObserverInterface {
       Builder&& setType(Type typeIn);
       Builder&& setNumBytes(const size_t numBytes);
       Builder&& setNumBodyBytes(size_t numBodyBytesIn);
+      Builder&& setNumHeaderBlockBytes(size_t numHeaderBlockBytesIn);
       Builder&& setHeaders(const proxygen::HTTPMessage& headersIn);
       Builder&& setBodyByteStreamRange(
           const BodyByteStreamRange& bodyByteStreamRangeIn);
@@ -252,6 +261,44 @@ class HTTPTransactionObserverInterface {
     explicit TxnAbortEvent(const BuilderFields& builderFields);
   };
 
+  /**
+   * The transaction's handler supplied egress: body bytes, or the end of the
+   * message. Reported from sendBody() and sendEOM() before the transaction
+   * passes what was supplied to its transport, and right after the headers
+   * when the handler sends headers with the EOM. Paired with
+   * BODY_BYTES_GENERATED, which reports what the transport took, it tells
+   * whether the transaction is waiting for its handler or for its transport.
+   */
+  struct TxnEgressSupplyEvent {
+    enum class Type : uint8_t {
+      BODY_SUPPLIED,
+      EOM_SUPPLIED,
+    };
+
+    const proxygen::TimePoint timestamp;
+    const Type type;
+    // Body bytes the handler supplied; unset for EOM_SUPPLIED.
+    const folly::Optional<uint64_t> maybeBodyBytes;
+
+    struct BuilderFields {
+      folly::Optional<std::reference_wrapper<const proxygen::TimePoint>>
+          maybeTimestampRef;
+      folly::Optional<Type> maybeType;
+      folly::Optional<uint64_t> maybeBodyBytes;
+      explicit BuilderFields() = default;
+    };
+
+    struct Builder : public BuilderFields {
+      Builder&& setTimestamp(const proxygen::TimePoint& timestampIn);
+      Builder&& setType(Type typeIn);
+      Builder&& setBodyBytes(uint64_t bodyBytesIn);
+      TxnEgressSupplyEvent build() &&;
+      explicit Builder() = default;
+    };
+
+    explicit TxnEgressSupplyEvent(const BuilderFields& builderFields);
+  };
+
   virtual void onBytesEvent(HTTPTransactionObserverAccessor* /* txn */,
                             const TxnBytesEvent& /* event */) noexcept {
   }
@@ -262,6 +309,11 @@ class HTTPTransactionObserverInterface {
 
   virtual void onAbortEvent(HTTPTransactionObserverAccessor* /* txn */,
                             const TxnAbortEvent& /* event */) noexcept {
+  }
+
+  virtual void onEgressSupplyEvent(
+      HTTPTransactionObserverAccessor* /* txn */,
+      const TxnEgressSupplyEvent& /* event */) noexcept {
   }
 };
 

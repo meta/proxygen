@@ -1841,6 +1841,13 @@ class HTTPTransaction
       HTTPException::Direction direction,
       const HTTPException& error);
 
+  // Reports what the handler supplied to `TxnEgressSupply` observers; does
+  // nothing without one.
+  void emitEgressSupplyEvent(
+      HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Type type,
+      folly::Optional<uint64_t> maybeBodyBytes = folly::none,
+      folly::Optional<TimePoint> maybeTimestamp = folly::none);
+
   class RateLimitCallback : public folly::HHWheelTimer::Callback {
    public:
     explicit RateLimitCallback(HTTPTransaction& txn) : txn_(txn) {

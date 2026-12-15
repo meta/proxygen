@@ -616,6 +616,39 @@ attachTxnAbortObserverOnRequestStarted(MockSessionObserver& sessionObserver) {
   return txnObserver;
 }
 
+using TxnEgressSupplyEvent =
+    HTTPTransactionObserverInterface::TxnEgressSupplyEvent;
+
+auto egressSupplyBodyEventIs(uint64_t bodyBytes) {
+  return AllOf(Field(&TxnEgressSupplyEvent::type,
+                     TxnEgressSupplyEvent::Type::BODY_SUPPLIED),
+               Field(&TxnEgressSupplyEvent::maybeBodyBytes,
+                     testing::Optional(Eq(bodyBytes))));
+}
+
+auto egressSupplyEomEventIs() {
+  return AllOf(Field(&TxnEgressSupplyEvent::type,
+                     TxnEgressSupplyEvent::Type::EOM_SUPPLIED),
+               Field(&TxnEgressSupplyEvent::maybeBodyBytes, Eq(folly::none)));
+}
+
+// Attaches an observer of `eventSet` to the transaction when the request
+// starts.
+std::shared_ptr<MockHTTPTransactionObserver> attachTxnObserverOnRequestStarted(
+    MockSessionObserver& sessionObserver,
+    MockHTTPTransactionObserver::EventSet eventSet) {
+  auto txnObserver =
+      std::make_shared<NiceMock<MockHTTPTransactionObserver>>(eventSet);
+  EXPECT_CALL(sessionObserver, requestStarted(_, _))
+      .WillOnce(
+          [txnObserver](
+              HTTPSessionObserverAccessor*,
+              const HTTPSessionObserverInterface::RequestStartedEvent& event) {
+            EXPECT_TRUE(event.txnObserverAccessor->addObserver(txnObserver));
+          });
+  return txnObserver;
+}
+
 } // namespace
 
 TEST_P(HQDownstreamSessionTest, Observer_TxnAbortEventOnStopSending) {
@@ -910,6 +943,82 @@ TEST_P(HQDownstreamSessionTest, Observer_NoTxnAbortEventOnCompletion) {
           .build());
   auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
   EXPECT_CALL(*txnObserver, onAbortEvent(_, _)).Times(0);
+  sendRequest();
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&handler] { handler->sendReplyWithBody(200, 100); });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnEgressSupplyEvents) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnObserverOnRequestStarted(
+      *sessionObserver,
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(HTTPTransactionObserverInterface::Events::TxnEgressSupply)
+          .build());
+  {
+    InSequence enforceOrder;
+    EXPECT_CALL(*txnObserver,
+                onEgressSupplyEvent(_, egressSupplyBodyEventIs(100)));
+    EXPECT_CALL(*txnObserver,
+                onEgressSupplyEvent(_, egressSupplyBodyEventIs(50)));
+    EXPECT_CALL(*txnObserver, onEgressSupplyEvent(_, egressSupplyEomEventIs()));
+  }
+  sendRequest();
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&handler] {
+    handler->sendHeaders(200, 150);
+    handler->sendBody(100);
+    handler->sendBody(50);
+    handler->sendEOM();
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnEgressSupplyEventOnHeadersWithEOM) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnObserverOnRequestStarted(
+      *sessionObserver,
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(HTTPTransactionObserverInterface::Events::TxnEgressSupply)
+          .build());
+  EXPECT_CALL(*txnObserver, onEgressSupplyEvent(_, egressSupplyEomEventIs()));
+  sendRequest();
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&handler] {
+    HTTPMessage reply;
+    reply.setStatusCode(204);
+    handler->txn_->sendHeadersWithEOM(reply);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_NoTxnEgressSupplyEventUnsubscribed) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnObserverOnRequestStarted(
+      *sessionObserver,
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(HTTPTransactionObserverInterface::Events::TxnBytes)
+          .build());
+  EXPECT_CALL(*txnObserver, onEgressSupplyEvent(_, _)).Times(0);
   sendRequest();
   auto handler = addSimpleStrictHandler();
   handler->expectHeaders();

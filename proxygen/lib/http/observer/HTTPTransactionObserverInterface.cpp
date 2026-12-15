@@ -81,6 +81,13 @@ HTTPTransactionObserverInterface::TxnBytesEvent::Builder::setNumBodyBytes(
 }
 
 HTTPTransactionObserverInterface::TxnBytesEvent::Builder&&
+HTTPTransactionObserverInterface::TxnBytesEvent::Builder::
+    setNumHeaderBlockBytes(size_t numHeaderBlockBytesIn) {
+  numHeaderBlockBytes = numHeaderBlockBytesIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnBytesEvent::Builder&&
 HTTPTransactionObserverInterface::TxnBytesEvent::Builder::setHeaders(
     const HTTPMessage& headersIn) {
   maybeHeadersRef = headersIn;
@@ -112,6 +119,7 @@ HTTPTransactionObserverInterface::TxnBytesEvent::TxnBytesEvent(
       type(builderFields.type),
       maybeNumBytes(builderFields.numBytes),
       maybeNumBodyBytes(builderFields.numBodyBytes),
+      maybeNumHeaderBlockBytes(builderFields.numHeaderBlockBytes),
       maybeHeadersRef(builderFields.maybeHeadersRef),
       maybeBodyByteStreamRange(builderFields.maybeBodyByteStreamRange),
       maybeTxPacketInfo(builderFields.maybeTxPacketInfo) {
@@ -173,6 +181,39 @@ HTTPTransactionObserverInterface::TxnAbortEvent::TxnAbortEvent(
           *CHECK_NOTNULL(builderFields.maybeProxygenError.get_pointer())),
       codecError(builderFields.codecError),
       http3Error(builderFields.http3Error) {
+}
+
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder&&
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder::setTimestamp(
+    const proxygen::TimePoint& timestampIn) {
+  maybeTimestampRef = timestampIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder&&
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder::setType(
+    Type typeIn) {
+  maybeType = typeIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder&&
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder::setBodyBytes(
+    uint64_t bodyBytesIn) {
+  maybeBodyBytes = bodyBytesIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::Builder::build() && {
+  return TxnEgressSupplyEvent(*this);
+}
+
+HTTPTransactionObserverInterface::TxnEgressSupplyEvent::TxnEgressSupplyEvent(
+    const BuilderFields& builderFields)
+    : timestamp(*CHECK_NOTNULL(builderFields.maybeTimestampRef.get_pointer())),
+      type(*CHECK_NOTNULL(builderFields.maybeType.get_pointer())),
+      maybeBodyBytes(builderFields.maybeBodyBytes) {
 }
 
 } // namespace proxygen

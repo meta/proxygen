@@ -821,3 +821,62 @@ TEST_F(HTTPTransactionObservabilityTest,
   EXPECT_CALL(*observer, destroyed(Eq(txn_->getObserverAccessor()), _));
   txn_->onError(ex);
 }
+
+TEST_F(HTTPTransactionObservabilityTest,
+       HeaderBytesGeneratedReportsTheHeaderBlockApartFromEncoderBytes) {
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnBytes)
+          .build());
+  HTTPMessage response;
+  response.setStatusCode(200);
+  // As from QPACK: 40 encoder stream bytes and a 20-byte header block.
+  EXPECT_CALL(transport_, sendHeaders(txn_.get(), _, _, false))
+      .WillOnce(
+          [](HTTPTransaction*, const HTTPMessage&, HTTPHeaderSize* size, bool) {
+            size->compressed = 60;
+            size->compressedBlock = 20;
+          });
+  EXPECT_CALL(*observer, onBytesEvent(_, _))
+      .WillOnce(
+          [](HTTPTransactionObserverAccessor*, const TxnBytesEvent& event) {
+            EXPECT_THAT(event.type,
+                        Eq(TxnBytesEvent::Type::HEADER_BYTES_GENERATED));
+            EXPECT_THAT(event.maybeNumBytes, Optional(Eq(60)));
+            EXPECT_THAT(event.maybeNumHeaderBlockBytes, Optional(Eq(20)));
+          });
+  txn_->sendHeaders(response);
+
+  EXPECT_CALL(*observer, detached(Eq(txn_->getObserverAccessor()))).Times(1);
+  txn_->removeObserver(observer.get());
+}
+
+TEST_F(HTTPTransactionObservabilityTest,
+       HeaderBytesGeneratedOmitsABlockSizeLargerThanTheMessage) {
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnBytes)
+          .build());
+  HTTPMessage response;
+  response.setStatusCode(200);
+  // As from HPACK after a connection's first message, whose block size
+  // accumulates over the connection.
+  EXPECT_CALL(transport_, sendHeaders(txn_.get(), _, _, false))
+      .WillOnce(
+          [](HTTPTransaction*, const HTTPMessage&, HTTPHeaderSize* size, bool) {
+            size->compressed = 40;
+            size->compressedBlock = 100;
+          });
+  EXPECT_CALL(*observer, onBytesEvent(_, _))
+      .WillOnce(
+          [](HTTPTransactionObserverAccessor*, const TxnBytesEvent& event) {
+            EXPECT_THAT(event.type,
+                        Eq(TxnBytesEvent::Type::HEADER_BYTES_GENERATED));
+            EXPECT_THAT(event.maybeNumBytes, Optional(Eq(40)));
+            EXPECT_FALSE(event.maybeNumHeaderBlockBytes.has_value());
+          });
+  txn_->sendHeaders(response);
+
+  EXPECT_CALL(*observer, detached(Eq(txn_->getObserverAccessor()))).Times(1);
+  txn_->removeObserver(observer.get());
+}
