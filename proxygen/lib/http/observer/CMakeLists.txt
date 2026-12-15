@@ -32,6 +32,7 @@ proxygen_add_library(proxygen_http_observer_http_transaction_observer_interface
   SRCS
     HTTPTransactionObserverInterface.cpp
   EXPORTED_DEPS
+    proxygen_http_http_utils
     proxygen_http_message
     proxygen_utils_time_util
     Folly::folly_optional

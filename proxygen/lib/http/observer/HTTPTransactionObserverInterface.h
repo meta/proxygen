@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <folly/Optional.h>
+#include <proxygen/lib/http/HTTPException.h>
 #include <proxygen/lib/http/HTTPMessage.h>
 #include <proxygen/lib/utils/Time.h>
 
@@ -27,6 +28,7 @@ class HTTPTransactionObserverInterface {
   enum class Events {
     TxnBytes = 1,
     TxnPriority = 2,
+    TxnAbort = 3,
   };
 
   struct TxnBytesEvent {
@@ -187,12 +189,79 @@ class HTTPTransactionObserverInterface {
     bool applied;
   };
 
+  /**
+   * The transaction ended abnormally: an endpoint reset or cancelled its
+   * stream, or the connection under it closed or failed. Reported once per
+   * transaction, for the first such end; the errors and aborts that follow it
+   * on the same transaction are not reported.
+   */
+  struct TxnAbortEvent {
+    // Who ended the transaction.
+    enum class Initiator : uint8_t {
+      // This endpoint: the handler aborted the transaction, or the session
+      // aborted it after a timeout, a failed write or a protocol error it
+      // detected.
+      LOCAL,
+      // The peer reset, cancelled or refused the stream.
+      PEER,
+      // The connection closed or failed under the transaction.
+      CONNECTION,
+    };
+
+    const proxygen::TimePoint timestamp;
+    const Initiator initiator;
+    // The half of the stream the abort ended, from this endpoint's view. A
+    // peer's HTTP/3 RESET_STREAM ends INGRESS (the peer stopped sending), its
+    // HTTP/3 STOP_SENDING ends EGRESS (the peer stopped reading), and an
+    // HTTP/2 RST_STREAM ends both. A local abort with NO_ERROR, which only
+    // stops the request after the response's EOM, is not reported.
+    const HTTPException::Direction direction;
+    // proxygen's classification of the error; kErrorNone when the handler
+    // aborted the transaction.
+    const ProxygenError proxygenError;
+    // The HTTP/2-style code: the peer's RST_STREAM code, the code this
+    // endpoint aborted with, or the code the session mapped a peer's HTTP/3
+    // code to.
+    const folly::Optional<ErrorCode> codecError;
+    // The HTTP/3 application error code: the peer's STOP_SENDING or
+    // RESET_STREAM code, or the connection close code on CONNECTION aborts.
+    const folly::Optional<HTTP3::ErrorCode> http3Error;
+
+    struct BuilderFields {
+      folly::Optional<std::reference_wrapper<const proxygen::TimePoint>>
+          maybeTimestampRef;
+      folly::Optional<Initiator> maybeInitiator;
+      folly::Optional<HTTPException::Direction> maybeDirection;
+      folly::Optional<ProxygenError> maybeProxygenError;
+      folly::Optional<ErrorCode> codecError;
+      folly::Optional<HTTP3::ErrorCode> http3Error;
+      explicit BuilderFields() = default;
+    };
+
+    struct Builder : public BuilderFields {
+      Builder&& setTimestamp(const proxygen::TimePoint& timestampIn);
+      Builder&& setInitiator(Initiator initiatorIn);
+      Builder&& setDirection(HTTPException::Direction directionIn);
+      Builder&& setProxygenError(ProxygenError proxygenErrorIn);
+      Builder&& setCodecError(ErrorCode codecErrorIn);
+      Builder&& setHttp3Error(HTTP3::ErrorCode http3ErrorIn);
+      TxnAbortEvent build() &&;
+      explicit Builder() = default;
+    };
+
+    explicit TxnAbortEvent(const BuilderFields& builderFields);
+  };
+
   virtual void onBytesEvent(HTTPTransactionObserverAccessor* /* txn */,
                             const TxnBytesEvent& /* event */) noexcept {
   }
 
   virtual void onPriorityEvent(HTTPTransactionObserverAccessor* /* txn */,
                                const TxnPriorityEvent& /* event */) noexcept {
+  }
+
+  virtual void onAbortEvent(HTTPTransactionObserverAccessor* /* txn */,
+                            const TxnAbortEvent& /* event */) noexcept {
   }
 };
 

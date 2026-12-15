@@ -36,6 +36,10 @@ class MockHTTPTransactionObserver
               onPriorityEvent,
               (HTTPTransactionObserverAccessor*, const TxnPriorityEvent&),
               (noexcept));
+  MOCK_METHOD(void,
+              onAbortEvent,
+              (HTTPTransactionObserverAccessor*, const TxnAbortEvent&),
+              (noexcept));
 };
 
 class MockHTTPTransactionObserverAccessor

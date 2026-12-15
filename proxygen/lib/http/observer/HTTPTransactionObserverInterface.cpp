@@ -117,4 +117,62 @@ HTTPTransactionObserverInterface::TxnBytesEvent::TxnBytesEvent(
       maybeTxPacketInfo(builderFields.maybeTxPacketInfo) {
 }
 
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder&&
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder::setTimestamp(
+    const proxygen::TimePoint& timestampIn) {
+  maybeTimestampRef = timestampIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder&&
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder::setInitiator(
+    Initiator initiatorIn) {
+  maybeInitiator = initiatorIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder&&
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder::setDirection(
+    HTTPException::Direction directionIn) {
+  maybeDirection = directionIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder&&
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder::setProxygenError(
+    ProxygenError proxygenErrorIn) {
+  maybeProxygenError = proxygenErrorIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder&&
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder::setCodecError(
+    ErrorCode codecErrorIn) {
+  codecError = codecErrorIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder&&
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder::setHttp3Error(
+    HTTP3::ErrorCode http3ErrorIn) {
+  http3Error = http3ErrorIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnAbortEvent
+HTTPTransactionObserverInterface::TxnAbortEvent::Builder::build() && {
+  return TxnAbortEvent(*this);
+}
+
+HTTPTransactionObserverInterface::TxnAbortEvent::TxnAbortEvent(
+    const BuilderFields& builderFields)
+    : timestamp(*CHECK_NOTNULL(builderFields.maybeTimestampRef.get_pointer())),
+      initiator(*CHECK_NOTNULL(builderFields.maybeInitiator.get_pointer())),
+      direction(*CHECK_NOTNULL(builderFields.maybeDirection.get_pointer())),
+      proxygenError(
+          *CHECK_NOTNULL(builderFields.maybeProxygenError.get_pointer())),
+      codecError(builderFields.codecError),
+      http3Error(builderFields.http3Error) {
+}
+
 } // namespace proxygen
