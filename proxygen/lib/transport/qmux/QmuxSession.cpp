@@ -250,6 +250,7 @@ folly::coro::Task<void> QmuxSession::readLoop(Ptr self) {
   folly::IOBufQueue ingressBuf{folly::IOBufQueue::cacheChainLength()};
 
   resetIdleTimeout();
+  resetLivenessTimers();
 
   while (!sm.isClosed()) {
     bool eom = false;
@@ -272,6 +273,7 @@ folly::coro::Task<void> QmuxSession::readLoop(Ptr self) {
       eom = (*readRes == 0);
       codec.onIngress(ingressBuf.move());
       resetIdleTimeout();
+      resetLivenessTimers();
     }
 
     if (wtHandler_) {
@@ -283,6 +285,8 @@ folly::coro::Task<void> QmuxSession::readLoop(Ptr self) {
     }
   }
   idleTimeout_.cancelTimerCallback();
+  livenessPing_.cancelTimerCallback();
+  livenessTimeout_.cancelTimerCallback();
   XLOG(DBG4) << "QmuxSession::readLoop exiting";
   sm.shutdown(WtStreamManager::CloseSession{.err = 0x00,
                                             .msg = "stream ingress closed"});
@@ -306,6 +310,34 @@ void QmuxSession::onIdleTimeout() {
              << " effectiveMaxIdleTimeoutMs=" << effectiveMaxIdleTimeoutMs_;
   cs_.requestCancellation();
   sm.shutdown(WtStreamManager::CloseSession{.err = 0, .msg = "idle timeout"});
+}
+
+void QmuxSession::resetLivenessTimers() {
+  if (config_.livenessPingAfter.count() <= 0 ||
+      config_.livenessTimeout.count() <= 0) {
+    return;
+  }
+  livenessTimeout_.cancelTimerCallback();
+  livenessPing_.cancelTimerCallback();
+  executor_->scheduleTimeout(&livenessPing_, config_.livenessPingAfter);
+}
+
+void QmuxSession::onLivenessPingDue() {
+  pendingPing_ = QxPing{.sequenceNumber = nextPingSequence_++};
+  wtSmEgressCb.waitForEvent.signal();
+  executor_->scheduleTimeout(&livenessTimeout_, config_.livenessTimeout);
+}
+
+void QmuxSession::onLivenessTimeout() {
+  if (sm.isClosed()) {
+    return;
+  }
+  XLOG(DBG4) << "QmuxSession::onLivenessTimeout sess=" << this
+             << " livenessTimeoutMs=" << config_.livenessTimeout.count();
+  sessionEndError_ = kLivenessTimeoutError;
+  cs_.requestCancellation();
+  sm.shutdown(
+      WtStreamManager::CloseSession{.err = 0, .msg = "liveness timeout"});
 }
 
 folly::coro::Task<void> QmuxSession::writeLoop(Ptr self) {
@@ -356,6 +388,14 @@ folly::coro::Task<void> QmuxSession::writeLoop(Ptr self) {
         }
       }
       pendingPongs_.clear();
+    }
+
+    if (!writeFrameError && !sessionClosed && pendingPing_) {
+      folly::IOBufQueue frameBuf{folly::IOBufQueue::cacheChainLength()};
+      writePing(frameBuf, *pendingPing_);
+      pendingPing_.reset();
+      writeFrameError = !appendFrameToRecord(
+          recordBuf, egressBuf, frameBuf, recordPayloadLimit);
     }
 
     if (writeFrameError) {
@@ -494,7 +534,7 @@ void QmuxSession::readLoopFinished() noexcept {
   readLoopDone_ = true;
   if (writeLoopDone_) {
     if (auto* handler = std::exchange(wtHandler_, nullptr)) {
-      handler->onSessionEnd(folly::none);
+      handler->onSessionEnd(sessionEndError_);
     }
   }
 }
@@ -503,7 +543,7 @@ void QmuxSession::writeLoopFinished() noexcept {
   writeLoopDone_ = true;
   if (readLoopDone_) {
     if (auto* handler = std::exchange(wtHandler_, nullptr)) {
-      handler->onSessionEnd(folly::none);
+      handler->onSessionEnd(sessionEndError_);
     }
   }
 }

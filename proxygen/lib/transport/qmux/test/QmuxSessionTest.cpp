@@ -164,6 +164,12 @@ std::unique_ptr<folly::IOBuf> pingRecord(uint64_t seq) {
   return wrapInRecord(frames);
 }
 
+std::unique_ptr<folly::IOBuf> pongRecord(uint64_t seq) {
+  folly::IOBufQueue frames{folly::IOBufQueue::cacheChainLength()};
+  writePong(frames, QxPing{.sequenceNumber = seq});
+  return wrapInRecord(frames);
+}
+
 std::unique_ptr<folly::IOBuf> pingRecords(uint64_t count) {
   folly::IOBufQueue out{folly::IOBufQueue::cacheChainLength()};
   for (uint64_t seq = 0; seq < count; ++seq) {
@@ -417,7 +423,7 @@ class QmuxSessionTest : public ::testing::Test {
                                              peerParams.maxRecordSize,
                                              /*effectiveMaxIdleTimeoutMs=*/0,
                                              /*initialIngress=*/nullptr,
-                                             QmuxSession::Config{});
+                                             sessionConfig_);
     selfParams_ = selfParams;
     handler_ = std::make_unique<TestWtHandler>();
     session_->setHandler(handler_.get());
@@ -482,7 +488,34 @@ class QmuxSessionTest : public ::testing::Test {
   std::unique_ptr<TestWtHandler> handler_;
   std::shared_ptr<QmuxSession> session_;
   QxTransportParams selfParams_;
+  QmuxSession::Config sessionConfig_;
   WireParser wire_;
+};
+
+class QmuxSessionLivenessTest : public QmuxSessionTest {
+ protected:
+  static constexpr std::chrono::milliseconds kPingAfter{200};
+  static constexpr std::chrono::milliseconds kLivenessTimeout{400};
+  static constexpr int kSlackMs = 150;
+
+  void SetUp() override {
+    sessionConfig_.livenessPingAfter = kPingAfter;
+    sessionConfig_.livenessTimeout = kLivenessTimeout;
+    QmuxSessionTest::SetUp();
+  }
+
+  void drainUntilPingDue() {
+    drain(static_cast<int>(kPingAfter.count()) + kSlackMs);
+  }
+
+  std::vector<uint64_t> pingSequenceNumbers() const {
+    std::vector<uint64_t> sequenceNumbers;
+    sequenceNumbers.reserve(wire_.cb.pings.size());
+    for (const auto& ping : wire_.cb.pings) {
+      sequenceNumbers.push_back(ping.sequenceNumber);
+    }
+    return sequenceNumbers;
+  }
 };
 
 } // namespace
@@ -1116,4 +1149,61 @@ TEST_F(QmuxSessionTest, IdleTimer_ArmedWhenEffectiveTimeoutNonzero) {
   // Clean shutdown.
   rawTransport->addReadEvent(nullptr, /*eof=*/true);
   drain();
+}
+
+TEST_F(QmuxSessionTest, Liveness_OffSendsNoPings) {
+  drain(500);
+  parseWrites();
+
+  EXPECT_TRUE(wire_.cb.pings.empty());
+  EXPECT_EQ(handler_->sessionEndCount, 0);
+}
+
+TEST_F(QmuxSessionLivenessTest, Liveness_PingFollowsReceiveSilence) {
+  feedFromPeer(datagramRecord("data"));
+  parseWrites();
+  EXPECT_TRUE(wire_.cb.pings.empty());
+
+  drainUntilPingDue();
+  parseWrites();
+
+  EXPECT_EQ(pingSequenceNumbers(), std::vector<uint64_t>{0});
+  EXPECT_EQ(handler_->sessionEndCount, 0);
+}
+
+TEST_F(QmuxSessionLivenessTest, Liveness_SilentPeerClosesAtTheDeadline) {
+  drainUntilPingDue();
+  parseWrites();
+  ASSERT_EQ(pingSequenceNumbers(), std::vector<uint64_t>{0});
+  EXPECT_EQ(handler_->sessionEndCount, 0);
+
+  drain(static_cast<int>(kLivenessTimeout.count()));
+
+  EXPECT_EQ(handler_->sessionEndCount, 1);
+  EXPECT_EQ(handler_->sessionEndError,
+            folly::Optional<uint32_t>(QmuxSession::kLivenessTimeoutError));
+}
+
+TEST_F(QmuxSessionLivenessTest, Liveness_IngressCancelsTheDeadline) {
+  drainUntilPingDue();
+  parseWrites();
+  ASSERT_EQ(pingSequenceNumbers(), std::vector<uint64_t>{0});
+
+  feedFromPeer(datagramRecord("data"));
+  drain(static_cast<int>(kLivenessTimeout.count()));
+
+  EXPECT_EQ(handler_->sessionEndCount, 0);
+}
+
+TEST_F(QmuxSessionLivenessTest, Liveness_PongsKeepAQuietSessionOpen) {
+  constexpr uint64_t kRounds = 5;
+  for (uint64_t round = 0; round < kRounds; ++round) {
+    drainUntilPingDue();
+    parseWrites();
+    ASSERT_EQ(wire_.cb.pings.size(), round + 1);
+    feedFromPeer(pongRecord(wire_.cb.pings.back().sequenceNumber));
+  }
+
+  EXPECT_EQ(handler_->sessionEndCount, 0);
+  EXPECT_EQ(pingSequenceNumbers(), (std::vector<uint64_t>{0, 1, 2, 3, 4}));
 }

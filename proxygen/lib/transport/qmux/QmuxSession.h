@@ -40,6 +40,14 @@ class QmuxSession
  public:
   using Ptr = std::shared_ptr<QmuxSession>;
 
+  struct Config : CoroWtSessionBase::Config {
+    milliseconds livenessPingAfter{0};
+    milliseconds livenessTimeout{0};
+  };
+
+  static constexpr uint32_t kLivenessTimeoutError =
+      WebTransport::kInternalError - 1;
+
   QmuxSession(std::shared_ptr<quic::QuicExecutor> executor,
               WtDir dir,
               QxTransportParams selfParams,
@@ -114,20 +122,25 @@ class QmuxSession
 
   void resetIdleTimeout();
   void onIdleTimeout();
+  void resetLivenessTimers();
+  void onLivenessPingDue();
+  void onLivenessTimeout();
 
-  class IdleTimeoutCallback : public quic::QuicTimerCallback {
+  class TimerCallback : public quic::QuicTimerCallback {
    public:
-    explicit IdleTimeoutCallback(QmuxSession& session) noexcept
-        : session_(session) {
+    using Handler = void (QmuxSession::*)();
+    TimerCallback(QmuxSession& session, Handler onExpired) noexcept
+        : session_(session), onExpired_(onExpired) {
     }
     void timeoutExpired() noexcept override {
-      session_.onIdleTimeout();
+      (session_.*onExpired_)();
     }
     void callbackCanceled() noexcept override {
     }
 
    private:
     QmuxSession& session_;
+    Handler onExpired_;
   };
 
   std::shared_ptr<quic::QuicExecutor> executor_;
@@ -142,9 +155,14 @@ class QmuxSession
   std::unique_ptr<folly::IOBuf> initialIngress_;
   std::deque<std::unique_ptr<folly::IOBuf>> pendingDatagrams_;
   std::vector<QxPing> pendingPongs_;
+  std::optional<QxPing> pendingPing_;
+  uint64_t nextPingSequence_{0};
+  folly::Optional<uint32_t> sessionEndError_;
   uint64_t peerMaxRecordSize_;
   Config config_;
-  IdleTimeoutCallback idleTimeout_{*this};
+  TimerCallback idleTimeout_{*this, &QmuxSession::onIdleTimeout};
+  TimerCallback livenessPing_{*this, &QmuxSession::onLivenessPingDue};
+  TimerCallback livenessTimeout_{*this, &QmuxSession::onLivenessTimeout};
   bool readLoopDone_ : 1 {false};
   bool writeLoopDone_ : 1 {false};
 };
