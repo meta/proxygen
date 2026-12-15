@@ -55,7 +55,7 @@ proxygen_add_library(proxygen_http_coro_util_Transport
     Folly::folly_io_coro_transport_callbacks
     Folly::folly_logging_logging
   EXPORTED_DEPS
-    Folly::folly_io_coro_socket
+    Folly::folly_io_coro_transport
 )
 
 proxygen_add_library(proxygen_http_coro_util_executor_source_filter
@@ -69,7 +69,7 @@ proxygen_add_library(proxygen_http_coro_util_CoroWtSession
   SRCS
     CoroWtSession.cpp
   DEPS
-    Folly::folly_io_coro_socket
+    Folly::folly_io_coro_transport
     Folly::folly_logging_logging
   EXPORTED_DEPS
     proxygen_coro_source
