@@ -315,6 +315,36 @@ TEST(ParseURL, PortOverflow) {
   EXPECT_EQ(u->port(), 1);
 }
 
+TEST(ParseURL, LongerThanFieldOffsets) {
+  // http_parser_url describes each component with a 16 bit offset and length,
+  // so a URL that still fits parses exactly.
+  std::string url("http://foo.com/public");
+  url.append(65535 - url.size(), 'z');
+  auto u = ParseURL::parseURL(url);
+  ASSERT_TRUE(u.has_value());
+  EXPECT_EQ("foo.com", u->host());
+  EXPECT_EQ(url.substr(14), u->path());
+
+  // One byte past that, nothing can be described, so the parse has to fail
+  // rather than report a component built from wrapped offsets.
+  url.push_back('z');
+  EXPECT_FALSE(ParseURL::parseURLMaybeInvalid(url).valid());
+
+  // An authority 65536 bytes longer than "foo.com" used to be reported as
+  // host "foo.com", hiding the rest of it from anything checking the host.
+  std::string authority("foo.com");
+  authority.append(65524, 'a');
+  authority.append(".example.com");
+  EXPECT_FALSE(
+      ParseURL::parseURLMaybeInvalid("http://" + authority + "/").valid());
+
+  // Same for the path: "/public" followed by 65536 bytes was reported as
+  // path "/public".
+  std::string longPath("http://foo.com/public");
+  longPath.append(65536, 'z');
+  EXPECT_FALSE(ParseURL::parseURLMaybeInvalid(longPath).valid());
+}
+
 TEST(ParseURL, GetQueryParam) {
   auto u = ParseURL::parseURL("localhost/?foo=1&bar=2&baz&bazz=3&bak=");
   ASSERT_TRUE(u.has_value());
