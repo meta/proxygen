@@ -900,6 +900,7 @@ void HTTPSession::onAbort(HTTPCodec::StreamID streamID, ErrorCode code) {
   ex.setCodecStatusCode(code);
   DestructorGuard dg(this);
 
+  txn->onPeerAbort(HTTPException::Direction::INGRESS_AND_EGRESS, ex);
   txn->onError(ex);
 }
 

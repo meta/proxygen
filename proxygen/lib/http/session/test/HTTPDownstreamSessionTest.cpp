@@ -4070,6 +4070,50 @@ TEST_F(HTTP2DownstreamSessionTest, Observer_TxnPriorityEventsAreRequested) {
   expectDetachSession();
 }
 
+TEST_F(HTTP2DownstreamSessionTest, Observer_TxnAbortEventOnRstStream) {
+  using TxnAbortEvent = HTTPTransactionObserverInterface::TxnAbortEvent;
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = std::make_shared<NiceMock<MockHTTPTransactionObserver>>(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(HTTPTransactionObserverInterface::Events::TxnAbort)
+          .build());
+  EXPECT_CALL(*sessionObserver, requestStarted(_, _))
+      .WillOnce(
+          [txnObserver](
+              HTTPSessionObserverAccessor*,
+              const HTTPSessionObserverInterface::RequestStartedEvent& event) {
+            EXPECT_TRUE(event.txnObserverAccessor->addObserver(txnObserver));
+          });
+  EXPECT_CALL(*txnObserver,
+              onAbortEvent(
+                  _,
+                  AllOf(Field(&TxnAbortEvent::initiator,
+                              TxnAbortEvent::Initiator::PEER),
+                        Field(&TxnAbortEvent::direction,
+                              HTTPException::Direction::INGRESS_AND_EGRESS),
+                        Field(&TxnAbortEvent::proxygenError, kErrorStreamAbort),
+                        Field(&TxnAbortEvent::codecError,
+                              folly::make_optional(ErrorCode::CANCEL)),
+                        Field(&TxnAbortEvent::http3Error,
+                              folly::Optional<HTTP3::ErrorCode>()))));
+
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&handler] { handler->sendHeaders(200, 100); });
+  handler->expectError();
+  handler->expectDetachTransaction();
+  expectDetachSession();
+  const auto streamID = sendRequest();
+  folly::IOBufQueue rst{folly::IOBufQueue::cacheChainLength()};
+  clientCodec_->generateRstStream(rst, streamID, ErrorCode::CANCEL);
+  flushRequestsAndLoop(true, milliseconds(50), milliseconds(0), [&] {
+    transport_->addReadEvent(rst, milliseconds(10));
+  });
+}
+
 TEST_F(HTTP2DownstreamSessionTest,
        Observer_PriorityUpdateBeforeRequestIsDropped) {
   auto sessionObserver = addMockSessionObserver(

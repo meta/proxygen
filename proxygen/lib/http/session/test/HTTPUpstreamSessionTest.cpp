@@ -20,6 +20,7 @@
 #include <proxygen/lib/http/session/test/HTTPSessionMocks.h>
 #include <proxygen/lib/http/session/test/HTTPSessionTest.h>
 #include <proxygen/lib/http/session/test/MockByteEventTracker.h>
+#include <proxygen/lib/http/session/test/MockHTTPTransactionObserver.h>
 #include <proxygen/lib/http/session/test/MockSessionObserver.h>
 #include <proxygen/lib/http/session/test/TestUtils.h>
 #include <proxygen/lib/http/webtransport/WtUtils.h>
@@ -633,6 +634,56 @@ TEST_F(HTTP2UpstreamSessionTest, TestSetControllerInitHeaderIndexingStrat) {
   httpSession_->destroy();
 }
 
+namespace {
+
+std::unique_ptr<MockHTTPTransactionObserver> addTxnAbortObserver(
+    HTTPTransaction& txn) {
+  auto txnObserver = std::make_unique<NiceMock<MockHTTPTransactionObserver>>(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(HTTPTransactionObserverInterface::Events::TxnAbort)
+          .build());
+  txn.addObserver(txnObserver.get());
+  return txnObserver;
+}
+
+} // namespace
+
+// A server that sent its whole response may stop the rest of the request with
+// RST_STREAM(NO_ERROR) (RFC 9113 Section 8.1), which ends nothing abnormally.
+TEST_F(HTTP2UpstreamSessionTest,
+       Observer_NoTxnAbortEventOnNoErrorResetAfterResponse) {
+  auto egressCodec = makeServerCodec();
+  folly::IOBufQueue serverEgress(folly::IOBufQueue::cacheChainLength());
+  egressCodec->generateSettings(serverEgress);
+
+  auto handler = openTransaction();
+  auto txnObserver = addTxnAbortObserver(*handler->txn_);
+  EXPECT_CALL(*txnObserver, onAbortEvent(_, _)).Times(0);
+  handler->txn_->sendHeaders(getPostRequest(/*contentLength=*/2000));
+  handler->txn_->sendBody(makeBuf(1000));
+  eventBase_.loopOnce();
+
+  const auto txnId = handler->txn_->getID();
+  HTTPMessage resp;
+  resp.setStatusCode(200);
+  egressCodec->generateHeader(serverEgress, txnId, resp);
+  egressCodec->generateBody(
+      serverEgress, txnId, makeBuf(400), HTTPCodec::NoPadding, /*eom=*/true);
+  egressCodec->generateRstStream(serverEgress, txnId, ErrorCode::NO_ERROR);
+  handler->expectHeaders();
+  handler->expectBody();
+  handler->expectEOM();
+  handler->expectError([](const HTTPException& ex) {
+    EXPECT_EQ(ex.getCodecStatusCode(), ErrorCode::NO_ERROR);
+  });
+  handler->expectDetachTransaction();
+  auto input = serverEgress.move();
+  input->coalesce();
+  readAndLoop(input->data(), input->length());
+
+  httpSession_->dropConnection();
+}
+
 TEST_F(HTTP2UpstreamSessionTest, FullResponsePriorToEgressCompleteNoError) {
   // Server codec manually generates full response w/ eom followed by
   // RST_STREAM=NO_ERROR prior to client egress complete
@@ -646,6 +697,9 @@ TEST_F(HTTP2UpstreamSessionTest, FullResponsePriorToEgressCompleteNoError) {
     // reset txn_ if detachTransaction is invoked
     handler->txn_ = nullptr;
   });
+  // Nor does the NO_ERROR deferred behind paused ingress.
+  auto txnObserver = addTxnAbortObserver(*handler->txn_);
+  EXPECT_CALL(*txnObserver, onAbortEvent(_, _)).Times(0);
   auto req = getPostRequest(/*contentLength=*/2000);
   handler->txn_->sendHeaders(req);
   eventBase_.loopOnce();
