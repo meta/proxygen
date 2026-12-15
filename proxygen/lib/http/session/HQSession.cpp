@@ -1995,6 +1995,7 @@ void HQSession::handleWriteError(HQStreamTransportBase* hqStream,
   // HTTPTransaction state machine.
   HTTPException ex(HTTPException::Direction::INGRESS_AND_EGRESS,
                    folly::to<std::string>("Got error=", quic::toString(err)));
+  bool peerAbort = false;
   switch (err.type()) {
     case quic::QuicErrorCode::Type::ApplicationErrorCode: {
       // If we have an application error code, it must have
@@ -2007,6 +2008,7 @@ void HQSession::handleWriteError(HQStreamTransportBase* hqStream,
       ex.setProxygenError(h3ErrorCode == HTTP3::ErrorCode::HTTP_REQUEST_REJECTED
                               ? kErrorStreamUnacknowledged
                               : kErrorStreamAbort);
+      peerAbort = true;
       break;
     }
     case quic::QuicErrorCode::Type::LocalErrorCode: {
@@ -2016,6 +2018,19 @@ void HQSession::handleWriteError(HQStreamTransportBase* hqStream,
     }
     case quic::QuicErrorCode::Type::TransportErrorCode: {
       CHECK(false) << "Unexpected errorCode=" << *err.asTransportErrorCode();
+    }
+  }
+  if (!hqStream->detached_) {
+    // Reported before the stream is reset, which can discard its ACK state.
+    // A closing transport cancels every stream with the connection's error.
+    // Otherwise the peer stopped reading what we send, or a local write
+    // failed and the stream is aborted both ways.
+    if (!sock_ || !sock_->good()) {
+      hqStream->txn_.onConnectionAbort(ex);
+    } else if (peerAbort) {
+      hqStream->txn_.onPeerAbort(HTTPException::Direction::EGRESS, ex);
+    } else {
+      hqStream->txn_.onLocalAbort(ex);
     }
   }
   // Do I need a dguard here?
@@ -3191,6 +3206,16 @@ void HQSession::HQStreamTransportBase::onResetStream(HTTP3::ErrorCode errorCode,
     ex.setProxygenError(kErrorEarlyDataFailed);
   }
   ex.setHttp3ErrorCode(errorCode);
+  if (errorCode != HTTP3::ErrorCode::GIVEUP_ZERO_RTT && !detached_) {
+    // The peer stopped sending, unless the transport is closing: then it
+    // cancels every stream with the connection's error. GIVEUP_ZERO_RTT comes
+    // from this endpoint.
+    if (session_.sock_ && session_.sock_->good()) {
+      txn_.onPeerAbort(HTTPException::Direction::INGRESS, ex);
+    } else {
+      txn_.onConnectionAbort(ex);
+    }
+  }
   auto msg = ex.what();
   errorOnTransaction(ex);
   sendAbortImpl(replyError, msg);

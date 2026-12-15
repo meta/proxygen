@@ -583,6 +583,342 @@ TEST_P(HQDownstreamSessionTest, Observer_TxnPriorityEventBufferedUpdate) {
   hqSession_->closeWhenIdle();
 }
 
+namespace {
+
+using TxnAbortEvent = HTTPTransactionObserverInterface::TxnAbortEvent;
+
+auto abortEventIs(TxnAbortEvent::Initiator initiator,
+                  HTTPException::Direction direction,
+                  ProxygenError proxygenError,
+                  folly::Optional<ErrorCode> codecError,
+                  folly::Optional<HTTP3::ErrorCode> http3Error) {
+  return AllOf(Field(&TxnAbortEvent::initiator, initiator),
+               Field(&TxnAbortEvent::direction, direction),
+               Field(&TxnAbortEvent::proxygenError, proxygenError),
+               Field(&TxnAbortEvent::codecError, codecError),
+               Field(&TxnAbortEvent::http3Error, http3Error));
+}
+
+// Attaches a TxnAbort observer to the transaction when the request starts.
+std::shared_ptr<MockHTTPTransactionObserver>
+attachTxnAbortObserverOnRequestStarted(MockSessionObserver& sessionObserver) {
+  auto txnObserver = std::make_shared<NiceMock<MockHTTPTransactionObserver>>(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(HTTPTransactionObserverInterface::Events::TxnAbort)
+          .build());
+  EXPECT_CALL(sessionObserver, requestStarted(_, _))
+      .WillOnce(
+          [txnObserver](
+              HTTPSessionObserverAccessor*,
+              const HTTPSessionObserverInterface::RequestStartedEvent& event) {
+            EXPECT_TRUE(event.txnObserverAccessor->addObserver(txnObserver));
+          });
+  return txnObserver;
+}
+
+} // namespace
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnAbortEventOnStopSending) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  // Reported once: the handler's abort in reply is not reported again.
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::PEER,
+                                HTTPException::Direction::EGRESS,
+                                kErrorStreamAbort,
+                                ErrorCode::CANCEL,
+                                HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED)));
+  auto id = sendRequest(getGetRequest());
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([hdlr = handler.get()] { hdlr->sendHeaders(200, 100); });
+  handler->expectError([hdlr = handler.get()](const HTTPException&) {
+    hdlr->txn_->sendAbort();
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoopN(1);
+  socketDriver_->addStopSending(id, HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED);
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest,
+       Observer_TxnAbortEventOnStopSendingAfterResponseEOM) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  // The whole response was handed to the session but not delivered, so the
+  // client's cancel still ends it abnormally.
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::PEER,
+                                HTTPException::Direction::EGRESS,
+                                kErrorStreamAbort,
+                                ErrorCode::CANCEL,
+                                HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED)));
+  auto id = sendRequest(getGetRequest());
+  socketDriver_->setStreamFlowControlWindow(id, 0);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM(
+      [hdlr = handler.get()] { hdlr->sendReplyWithBody(200, 100); });
+  handler->expectError();
+  handler->expectDetachTransaction();
+  flushRequestsAndLoopN(1);
+  socketDriver_->addStopSending(id, HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED);
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnAbortEventOnResetStream) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::PEER,
+                                HTTPException::Direction::INGRESS,
+                                kErrorStreamAbort,
+                                folly::none,
+                                HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED)));
+  auto id = sendRequest(getPostRequest(10), false);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders([this, id] {
+    socketDriver_->addReadError(id,
+                                HTTP3::ErrorCode::HTTP_REQUEST_CANCELLED,
+                                std::chrono::milliseconds(0));
+    hqSession_->closeWhenIdle();
+  });
+  handler->expectError();
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnAbortEventOnLocalAbort) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::LOCAL,
+                                HTTPException::Direction::INGRESS_AND_EGRESS,
+                                kErrorNone,
+                                ErrorCode::INTERNAL_ERROR,
+                                folly::none)));
+  sendRequest();
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&handler] {
+    handler->sendHeaders(200, 100);
+    handler->txn_->sendBody(makeBuf(50));
+    handler->txn_->sendAbort();
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnAbortEventOnTimeout) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  EXPECT_CALL(*txnObserver,
+              onAbortEvent(_,
+                           abortEventIs(TxnAbortEvent::Initiator::LOCAL,
+                                        HTTPException::Direction::INGRESS,
+                                        kErrorTimeout,
+                                        folly::none,
+                                        folly::none)));
+  sendRequest(getPostRequest(10), false);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders([&handler] {
+    handler->txn_->setIdleTimeout(std::chrono::milliseconds(0));
+  });
+  handler->expectError(
+      [&handler](const HTTPException&) { handler->terminate(); });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnAbortEventOnWriteError) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  auto id = sendRequest(getGetRequest());
+  // Reported before the session resets the stream.
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::LOCAL,
+                                HTTPException::Direction::INGRESS_AND_EGRESS,
+                                kErrorWrite,
+                                folly::none,
+                                folly::none)))
+      .WillOnce(
+          [this, id](HTTPTransactionObserverAccessor*, const TxnAbortEvent&) {
+            EXPECT_FALSE(socketDriver_->streams_[id].error.has_value());
+          });
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([hdlr = handler.get()] { hdlr->sendHeaders(200, 100); });
+  handler->expectError();
+  handler->expectDetachTransaction();
+  flushRequestsAndLoopN(1);
+  socketDriver_->setWriteError(id);
+  handler->txn_->sendBody(makeBuf(50));
+  flushRequestsAndLoop();
+  EXPECT_TRUE(socketDriver_->streams_[id].error.has_value());
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest,
+       Observer_TxnAbortEventOnWriteErrorWhileTransportCloses) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  auto id = sendRequest(getGetRequest());
+  // Reported before the session resets the stream.
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::CONNECTION,
+                                HTTPException::Direction::INGRESS_AND_EGRESS,
+                                kErrorWrite,
+                                folly::none,
+                                folly::none)))
+      .WillOnce(
+          [this, id](HTTPTransactionObserverAccessor*, const TxnAbortEvent&) {
+            EXPECT_FALSE(socketDriver_->streams_[id].error.has_value());
+          });
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([hdlr = handler.get()] { hdlr->sendHeaders(200, 100); });
+  handler->expectError();
+  handler->expectDetachTransaction();
+  flushRequestsAndLoopN(1);
+  socketDriver_->sockGood_ = false;
+  socketDriver_->setWriteError(id);
+  handler->txn_->sendBody(makeBuf(50));
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_TxnAbortEventOnConnectionError) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::CONNECTION,
+                                HTTPException::Direction::INGRESS_AND_EGRESS,
+                                kErrorConnectionReset,
+                                folly::none,
+                                folly::none)));
+  sendRequest(getPostRequest(10), false);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders([this] {
+    eventBase_.runInLoop([this] {
+      socketDriver_->deliverConnectionError(
+          quic::QuicError(quic::TransportErrorCode::PROTOCOL_VIOLATION, ""));
+    });
+  });
+  handler->expectError();
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+}
+
+TEST_P(HQDownstreamSessionTest,
+       Observer_TxnAbortEventOnConnectionCloseWithApplicationError) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  // A closing transport cancels every stream with the connection's error,
+  // here an HTTP/3 code, which is not the peer resetting the stream.
+  EXPECT_CALL(
+      *txnObserver,
+      onAbortEvent(_,
+                   abortEventIs(TxnAbortEvent::Initiator::CONNECTION,
+                                HTTPException::Direction::INGRESS_AND_EGRESS,
+                                kErrorStreamAbort,
+                                folly::none,
+                                HTTP3::ErrorCode::HTTP_NO_ERROR)));
+  sendRequest(getPostRequest(10), false);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders([this] {
+    eventBase_.runInLoop([this] {
+      // As a real transport does, it stops being good before it cancels.
+      socketDriver_->sockGood_ = false;
+      socketDriver_->deliverConnectionError(
+          quic::QuicError(HTTP3::ErrorCode::HTTP_NO_ERROR, ""));
+    });
+  });
+  handler->expectError();
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+}
+
+TEST_P(HQDownstreamSessionTest,
+       Observer_NoTxnAbortEventOnNoErrorAbortAfterResponse) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  // NO_ERROR only stops the request once the response is complete.
+  EXPECT_CALL(*txnObserver, onAbortEvent(_, _)).Times(0);
+  sendRequest(getPostRequest(10), false);
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders([hdlr = handler.get()] {
+    hdlr->sendReplyWithBody(200, 100);
+    hdlr->txn_->sendAbort(ErrorCode::NO_ERROR);
+  });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
+TEST_P(HQDownstreamSessionTest, Observer_NoTxnAbortEventOnCompletion) {
+  auto sessionObserver = addMockSessionObserver(
+      MockSessionObserver::EventSetBuilder()
+          .enable(HTTPSessionObserverInterface::Events::RequestStarted)
+          .build());
+  auto txnObserver = attachTxnAbortObserverOnRequestStarted(*sessionObserver);
+  EXPECT_CALL(*txnObserver, onAbortEvent(_, _)).Times(0);
+  sendRequest();
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM([&handler] { handler->sendReplyWithBody(200, 100); });
+  handler->expectDetachTransaction();
+  flushRequestsAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
 TEST_P(HQDownstreamSessionTest, GetStopSending) {
   auto id = sendRequest(getGetRequest());
   auto handler = addSimpleStrictHandler();

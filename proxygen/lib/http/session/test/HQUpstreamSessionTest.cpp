@@ -257,6 +257,34 @@ TEST_P(HQUpstreamSessionTest, SimpleGet) {
   hqSession_->closeWhenIdle();
 }
 
+// A server that sent its whole response may stop the rest of the request with
+// H3_NO_ERROR (RFC 9114 Section 4.1), which ends nothing abnormally.
+TEST_P(HQUpstreamSessionTest,
+       Observer_NoTxnAbortEventOnNoErrorStopSendingAfterResponse) {
+  auto handler = openTransaction();
+  auto* txn = handler->txn_;
+  auto txnObserver = std::make_unique<NiceMock<MockHTTPTransactionObserver>>(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(HTTPTransactionObserverInterface::Events::TxnAbort)
+          .build());
+  txn->addObserver(txnObserver.get());
+  EXPECT_CALL(*txnObserver, onAbortEvent(_, _)).Times(0);
+  txn->sendHeaders(getPostRequest(/*contentLength=*/100));
+  txn->sendBody(makeBuf(50));
+  handler->expectHeaders();
+  handler->expectBody();
+  handler->expectEOM();
+  handler->expectError();
+  handler->expectDetachTransaction();
+  const auto id = txn->getID();
+  auto resp = makeResponse(200, 100);
+  sendResponse(id, *std::get<0>(resp), std::move(std::get<1>(resp)), true);
+  flushAndLoopN(1);
+  socketDriver_->addStopSending(id, HTTP3::ErrorCode::HTTP_NO_ERROR);
+  flushAndLoop();
+  hqSession_->closeWhenIdle();
+}
+
 TEST_P(HQUpstreamSessionTest, BodyBytesGeneratedIncludesStreamRange) {
   auto handler = openTransaction();
   auto* txn = handler->txn_;
