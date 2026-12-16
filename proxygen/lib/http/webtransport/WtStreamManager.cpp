@@ -688,9 +688,10 @@ void WtStreamManager::setWriteCb(WtWriteHandle& wh,
 
 uint64_t WtStreamManager::recvBytesAvail(
     const WtReadHandle& rh) const noexcept {
-  return std::min(
-      connRecvFc_.getAvailable(),
-      static_cast<const ReadHandle&>(rh).streamRecvFc_.getAvailable());
+  const auto& handle = static_cast<const ReadHandle&>(rh);
+  return handle.ingress_.fin ? 0
+                             : std::min(connRecvFc_.getAvailable(),
+                                        handle.streamRecvFc_.getAvailable());
 }
 
 uint64_t WtStreamManager::streamBytesReceived(

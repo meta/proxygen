@@ -996,6 +996,25 @@ TEST_F(QuicWtSessionTest, ReleaseFlowControlOnAppRead) {
   EXPECT_TRUE(fut.isReady());
 }
 
+TEST_F(QuicWtSessionTest, ReadAfterFinDoesNotResumeQuicRead) {
+  // peer uni stream data+fin is buffered before the app reads; the quic stream
+  // is finished, so the read must not resume it
+  auto sock = socketDriver_.getSocket();
+  WebTransport::StreamReadHandle* readHandle = nullptr;
+  EXPECT_CALL(*handler_, onNewUniStream(_))
+      .WillOnce(
+          [&](WebTransport::StreamReadHandle* handle) { readHandle = handle; });
+  socketDriver_.addReadEvent(2, folly::IOBuf::copyBuffer("hello"), true);
+  eventBase_.loopOnce();
+  ASSERT_NE(readHandle, nullptr);
+
+  EXPECT_CALL(*sock, releaseManualReadFlowControl(2, 5));
+  EXPECT_CALL(*sock, resumeRead(2)).Times(0);
+  auto fut = readHandle->readStreamData();
+  ASSERT_TRUE(fut.isReady());
+  EXPECT_TRUE(fut.value().fin);
+}
+
 TEST_F(QuicWtSessionTest, StopSendingUnreadLeavesReleaseToQuic) {
   // peer uni stream data+fin is buffered; app stops sending without reading.
   // quic's stopSending releases the held credit, even for a removed stream.
