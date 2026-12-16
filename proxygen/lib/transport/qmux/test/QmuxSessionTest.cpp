@@ -576,6 +576,36 @@ TEST_F(QmuxSessionTest, ManyPings_SplitsPongsIntoPeerSizedRecords) {
   }
 }
 
+TEST_F(QmuxSessionTest, PingsAtPendingPongLimitWhileWriteStalled_AllAnswered) {
+  transport_->pauseWrites();
+  feedFromPeer(pingRecord(/*seq=*/0));
+  feedFromPeer(pingRecords(QmuxSession::kMaxPendingPongs));
+  transport_->resumeWrites();
+  drain();
+  parseWrites();
+
+  EXPECT_TRUE(wire_.cb.connectionCloses.empty());
+  EXPECT_EQ(wire_.cb.pongs.size(), QmuxSession::kMaxPendingPongs + 1);
+  EXPECT_EQ(handler_->sessionEndCount, 0);
+}
+
+TEST_F(QmuxSessionTest,
+       PingsOverPendingPongLimitWhileWriteStalled_ClosesSession) {
+  feedFromPeer(streamRecord(kPeerBidiId, "hello", /*fin=*/false));
+  transport_->pauseWrites();
+  feedFromPeer(pingRecord(/*seq=*/0));
+  feedFromPeer(pingRecords(QmuxSession::kMaxPendingPongs + 2));
+  transport_->resumeWrites();
+  drain();
+  parseWrites();
+
+  EXPECT_EQ(wire_.cb.pongs.size(), 1);
+  ASSERT_EQ(wire_.cb.connectionCloses.size(), 1);
+  EXPECT_EQ(wire_.cb.connectionCloses[0].errorCode,
+            static_cast<uint64_t>(QmuxErrorCode::PROTOCOL_VIOLATION));
+  EXPECT_EQ(handler_->sessionEndCount, 1);
+}
+
 // 5) An inbound CONNECTION_CLOSE drives the session to onSessionEnd.
 TEST_F(QmuxSessionTest, OnConnectionClose_FiresSessionEnd) {
   feedFromPeer(connectionCloseRecord(/*err=*/0x0, "bye"));

@@ -47,6 +47,7 @@ class QmuxSession
 
   static constexpr uint32_t kLivenessTimeoutError =
       WebTransport::kInternalError - 1;
+  static constexpr size_t kMaxPendingPongs{4096};
 
   QmuxSession(std::shared_ptr<quic::QuicExecutor> executor,
               WtDir dir,

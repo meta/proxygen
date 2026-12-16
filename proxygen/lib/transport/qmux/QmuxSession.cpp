@@ -104,7 +104,20 @@ class QmuxCallback : public QmuxCodec::Callback {
 
   void onPing(QxPing p) noexcept override {
     XLOG(DBG6) << __func__ << "; seq=" << p.sequenceNumber;
-    session_.pendingPongs_.emplace_back(p);
+    if (sm_.isClosed()) {
+      return;
+    }
+    auto& pendingPongs = session_.pendingPongs_;
+    if (pendingPongs.size() >= QmuxSession::kMaxPendingPongs) {
+      XLOG_EVERY_MS(WARN, 10000) << "QMUX peer exceeded pending pong limit="
+                                 << QmuxSession::kMaxPendingPongs;
+      pendingPongs.clear();
+      sm_.onCloseSession(WtStreamManager::CloseSession{
+          .err = static_cast<uint64_t>(QmuxErrorCode::PROTOCOL_VIOLATION),
+          .msg = "too many pending pongs"});
+      return;
+    }
+    pendingPongs.emplace_back(p);
     session_.wtSmEgressCb.waitForEvent.signal();
   }
 
