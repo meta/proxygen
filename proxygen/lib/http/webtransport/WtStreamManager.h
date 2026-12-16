@@ -231,7 +231,8 @@ struct WtStreamManager {
   };
   void setWriteCb(WtWriteHandle& wh, WriteCallback* wcb) noexcept;
 
-  // returns min(recv_conn_fc_avail, recv_stream_fc_avail)
+  // returns min(recv_conn_fc_avail, recv_stream_fc_avail), or 0 once fin has
+  // been enqueued
   [[nodiscard]] uint64_t recvBytesAvail(const WtReadHandle& rh) const noexcept;
 
   // Returns total bytes enqueued on the stream's receive side (i.e. the

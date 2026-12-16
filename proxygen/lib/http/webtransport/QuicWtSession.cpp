@@ -522,7 +522,8 @@ void QuicWtSessionBase::maybeResumeIngress(
   if (sm_.recvBytesAvail(handle) > 0) {
     XLOG(DBG4) << __func__ << "; id=" << id;
     auto res = quicSocket_->resumeRead(id);
-    XLOG_IF(ERR, res.hasError()) << __func__ << "; err id=" << id;
+    XLOG_IF(ERR, res.hasError())
+        << __func__ << "; err id=" << id << "; err=" << res.error();
   }
 }
 
