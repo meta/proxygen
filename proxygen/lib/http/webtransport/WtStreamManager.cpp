@@ -275,14 +275,12 @@ struct WtStreamManager::KeepAlive {
  * Otherwise release both connection- and stream-level flow control
  */
 void Accessor::maybeGrantFc(ReadHandle* rh, uint64_t bytesRead) noexcept {
-  // TODO(@damlaj): user-defined flow control values and release when 50% is
-  // read
   XLOG(DBG6) << __func__ << "; rh=" << rh;
   if (rh) { // handle stream-level flow control
-    uint64_t initStreamRecvFc = sm_.initStreamRecvFc(rh->getID());
+    const uint64_t initStreamRecvFc = sm_.initStreamRecvFc(rh->getID());
     auto& streamRecv = rh->streamRecvFc_;
     // if peer has less than rwnd / 2 to send, issue fc
-    bool issueFc = streamRecv.getAvailable() <= (initStreamRecvFc / 2);
+    const bool issueFc = streamRecv.getAvailable() <= (initStreamRecvFc / 2);
     XLOG(DBG6) << __func__ << "avail=" << streamRecv.getAvailable()
                << "; issue=" << issueFc;
     if (issueFc) {
@@ -290,11 +288,11 @@ void Accessor::maybeGrantFc(ReadHandle* rh, uint64_t bytesRead) noexcept {
       sm_.enqueueEvent(MaxStreamData{{streamRecv.getMaxOffset()}, rh->getID()});
     }
   }
-  uint64_t initConnRecvFc = sm_.wtConfig_.selfMaxConnData;
+  const uint64_t initConnRecvFc = sm_.wtConfig_.selfMaxConnData;
   // if peer has less than rwnd / 2 to send, issue fc
   auto& connRecv = sm_.connRecvFc_;
   sm_.connBytesRead_ += bytesRead;
-  bool issueFc =
+  const bool issueFc =
       (connRecv.getMaxOffset() - sm_.connBytesRead_) <= (initConnRecvFc / 2);
   XLOG(DBG6) << __func__ << "; connMaxOffset=" << connRecv.getMaxOffset()
              << "; connBytesRead=" << sm_.connBytesRead_
@@ -978,10 +976,9 @@ folly::Expected<folly::Unit, ReadHandle::ErrCode> ReadHandle::stopSending(
   if (auto p = resetPromise(); p.valid()) { // resolve pending read with ex
     p.setException(makeWtException(kInternalWtErr, "tx stop_sending"));
   }
-  if (ingress_.fin) { // peer done sending; release conn-fc & dealloc
-    const auto len = ingress_.chain.computeChainDataLength();
-    smAccessor_.maybeGrantFc(/*rh=*/nullptr, len);
-    finish(/*done=*/true); // may delete this
+  std::ignore = ingress_.chain.pop();
+  if (ingress_.fin) {      // peer done sending; release conn-fc & dealloc
+    finish(/*done=*/true); // may delete `this`
   } else {
     smAccessor_.stopSending(*this, error);
   }
@@ -989,13 +986,17 @@ folly::Expected<folly::Unit, ReadHandle::ErrCode> ReadHandle::stopSending(
 }
 
 Result ReadHandle::enqueue(StreamData&& data) noexcept {
-  auto len = computeChainLength(data.data);
+  const auto len = computeChainLength(data.data);
   const bool ingressDone = state_ == ReadHandleState::Closed || ingress_.fin;
   if (ingressDone || !streamRecvFc_.reserve(len)) { // error
     return Result::Fail;
   }
-  if (len > 0) {
-    // TODO(@damlaj): can improve here and elide buffering when half-closed
+  /**
+   * As an optimization, we elide buffering ingress data if application invoked
+   * ::stopSending. We hold advertising additional conn-level flow control until
+   * the peer's subsequent rst_stream or fin.
+   */
+  if (len > 0 && state_ == ReadHandleState::Open) {
     ingress_.chain.appendToChain(std::move(data.data));
   }
   ingress_.fin = data.fin;
@@ -1003,6 +1004,7 @@ Result ReadHandle::enqueue(StreamData&& data) noexcept {
              << "; p.valid()=" << promise_.valid();
   if (auto p = resetPromise(); p.valid()) {
     // issue only conn-level fc if we've rx'd fin
+    bytesRead_ += len;
     smAccessor_.maybeGrantFc(ingress_.fin ? nullptr : this, len);
     p.setValue(StreamData{ingress_.chain.pop(), ingress_.fin});
     if (rcb_) {
@@ -1010,9 +1012,7 @@ Result ReadHandle::enqueue(StreamData&& data) noexcept {
     }
     finish(ingress_.fin);
   } else if (state_ == ReadHandleState::HalfClosed && ingress_.fin) {
-    // HalfClosed => app will not read anymore; issue conn-fc & dealloc on fin
-    smAccessor_.maybeGrantFc(/*rh=*/nullptr,
-                             ingress_.chain.computeChainDataLength());
+    // HalfClosed => app will not read anymore; on fin issue conn-fc & dealloc
     finish(ingress_.fin);
   }
   return Result::Ok;
@@ -1038,9 +1038,7 @@ void ReadHandle::cancel(folly::exception_wrapper ex,
   if (auto p = resetPromise(); p.valid()) {
     p.setException(ex_);
   }
-  // release conn fc credit to peer
-  auto len = ingress_.chain.computeChainDataLength();
-  smAccessor_.maybeGrantFc(/*rh=*/nullptr, len);
+  // releases conn fc credit to peer via ::finish
   cs_.requestCancellation();
   finish(/*done=*/true);
 }
@@ -1052,6 +1050,11 @@ ReadPromise ReadHandle::resetPromise() noexcept {
 void ReadHandle::finish(bool done) noexcept {
   if (done) {
     state_ = ReadHandleState::Closed;
+    // potentially grant additional connection-level fc
+    const uint64_t grant = streamRecvFc_.getCurrentOffset() - bytesRead_;
+    if (grant > 0) {
+      smAccessor_.maybeGrantFc(/*rh=*/nullptr, grant);
+    }
     smAccessor_.done(*this);
   }
 }

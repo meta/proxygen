@@ -713,11 +713,12 @@ TEST_F(WtStreamManagerTest, StopSendingResetStreamTest) {
 }
 
 TEST_F(WtStreamManagerTest, StopSendingTest) {
-  config.selfMaxStreamsUni = 8;
-  reinit(config);
   constexpr auto kBufLen = 65'535;
+  config.selfMaxStreamsUni = 3;
+  config.selfMaxStreamDataUni = kBufLen;
 
   {
+    reinit(config);
     // StopSending on an ingress stream marks it as half closed; stream is only
     // closed when we rx a reset_stream or eom from peer (to account for flow
     // control)
@@ -740,21 +741,23 @@ TEST_F(WtStreamManagerTest, StopSendingTest) {
     events = streamManager->moveEvents();
     EXPECT_EQ(events.size(), 0);
 
-    // rxing eom from peer triggers conn-fc even if application does not read
+    // rxing eom from peer triggers deallocation & conn-fc as application does
+    // not / cannot read
     streamManager->enqueue(*uni, {.data = nullptr, .fin = true});
     events = streamManager->moveEvents();
     EXPECT_EQ(events.size(), 1);
-    EXPECT_TRUE(std::holds_alternative<MaxConnData>(events[0]));
-    // stream now deallocated
+    auto* md = CHECK_NOTNULL(std::get_if<MaxConnData>(&events.at(0)));
+    EXPECT_EQ(md->maxData, kBufLen * 2);
     EXPECT_FALSE(streamManager->hasStreams());
   }
 
   // identical to above, but tests ingress reset_stream instead of eof
   {
+    reinit(config);
     // StopSending on an ingress stream marks it as half closed; stream is only
     // closed when we rx a reset_stream or eom from peer (to account for flow
     // control)
-    auto* uni = CHECK_NOTNULL(streamManager->getOrCreateIngressHandle(0x07));
+    auto* uni = CHECK_NOTNULL(streamManager->getOrCreateIngressHandle(0x03));
     uni->stopSending(0x00);
 
     // validate StopSending event is enqueued
@@ -769,26 +772,57 @@ TEST_F(WtStreamManagerTest, StopSendingTest) {
     events = streamManager->moveEvents();
     EXPECT_EQ(events.size(), 0);
 
-    // rxing rst_stream from peer triggers conn-fc even if application does not
-    // read
-    streamManager->onResetStream({.streamId = 0x07});
+    // rxing rst_stream from peer triggers dealloc & conn-fc as application does
+    // not / cannot read
+    streamManager->onResetStream({.streamId = uni->getID()});
     events = streamManager->moveEvents();
     EXPECT_EQ(events.size(), 1);
-    EXPECT_TRUE(std::holds_alternative<MaxConnData>(events[0]));
-    // stream now deallocated
+    auto* md = CHECK_NOTNULL(std::get_if<MaxConnData>(&events.at(0)));
+    EXPECT_EQ(md->maxData, kBufLen * 2);
     EXPECT_FALSE(streamManager->hasStreams());
   }
 
   {
+    reinit(config);
     // StopSending when ingress fin already buffered releases conn fc & deallocs
-    auto* uni = CHECK_NOTNULL(streamManager->getOrCreateIngressHandle(0x0b));
+    auto* uni = CHECK_NOTNULL(streamManager->getOrCreateIngressHandle(0x03));
     streamManager->enqueue(*uni, {.data = makeBuf(kBufLen), .fin = true});
     uni->stopSending(0x00);
 
     auto events = streamManager->moveEvents();
     EXPECT_EQ(events.size(), 1);
-    EXPECT_TRUE(std::holds_alternative<MaxConnData>(events[0]));
+    auto* md = CHECK_NOTNULL(std::get_if<MaxConnData>(&events.at(0)));
+    EXPECT_EQ(md->maxData, kBufLen * 2);
     // dealloc'd on stop sending
+    EXPECT_FALSE(streamManager->hasStreams());
+  }
+
+  {
+    // StopSending after partial read
+    reinit(config);
+    constexpr uint16_t kChunkSize = 15'000;
+    auto* uni = CHECK_NOTNULL(streamManager->getOrCreateIngressHandle(0x03));
+    streamManager->enqueue(*uni, {.data = makeBuf(kChunkSize), .fin = false});
+    auto read = uni->readStreamData().value();
+    EXPECT_EQ(read.data->computeChainDataLength(), kChunkSize);
+
+    // enqueue more data and ::stopSending => no events
+    streamManager->enqueue(*uni, {.data = makeBuf(kChunkSize), .fin = false});
+    uni->stopSending(0x00);
+    auto events = streamManager->moveEvents();
+    EXPECT_TRUE(std::holds_alternative<StopSending>(events.at(0)));
+
+    // more data => ingress dropped
+    streamManager->enqueue(*uni, {.data = makeBuf(kChunkSize), .fin = false});
+
+    // fin => dealloc & conn-fc released
+    streamManager->enqueue(*uni, {.data = nullptr, .fin = true});
+
+    events = streamManager->moveEvents();
+    EXPECT_EQ(events.size(), 1);
+    auto* md = CHECK_NOTNULL(std::get_if<MaxConnData>(&events.at(0)));
+    EXPECT_EQ(md->maxData, kBufLen + kChunkSize * 3);
+    // dealloc'd on fin
     EXPECT_FALSE(streamManager->hasStreams());
   }
 }
