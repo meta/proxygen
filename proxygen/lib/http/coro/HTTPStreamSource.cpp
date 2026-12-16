@@ -159,19 +159,18 @@ void HTTPStreamSource::padding(uint16_t bytes) {
   }
 }
 
-bool HTTPStreamSource::eom() {
-  if (!validateStateTransition(HTTPTransactionIngressSM::Event::onEOM) ||
-      !validateContentLength(/*eom=*/true)) {
-    return false;
+void HTTPStreamSource::eom() {
+  if (!validateStateTransition(HTTPTransactionIngressSM::Event::onEOM)) {
+    return;
   }
-  const auto completedNormally = !error_;
+  validateContentLength(/*eom=*/true);
   if (!sinkMode_) {
     if (bodyQueue_.empty()) {
       if (headerQueue_.empty()) {
         // both queues are empty, put eom in body queue
         bodyQueue_.emplace_back(nullptr, true);
-        XLOG(DBG6) << "placing eom in bodyQueue_ id=" << id_;
         event_.signal();
+        XLOG(DBG6) << "placing eom in bodyQueue_ id=" << id_;
       } else {
         // body queue is empty but header queue is not empty, put eom in
         // header queue
@@ -190,7 +189,6 @@ bool HTTPStreamSource::eom() {
   } else {
     XLOG(DBG4) << "discarding eom for sinkMode_ id=" << id_;
   }
-  return completedNormally;
 }
 
 void HTTPStreamSource::abort(HTTPErrorCode error,
