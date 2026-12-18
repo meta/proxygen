@@ -46,7 +46,8 @@ folly::Expected<WTStreamCapsule, QmuxErrorCode> parseStream(
     folly::io::Cursor& cursor,
     uint8_t flags,
     size_t length,
-    const OffsetValidator& validateOffset) {
+    folly::FunctionRef<bool(uint64_t streamId, uint64_t offset)>
+        validateOffset) {
   WTStreamCapsule frame;
 
   bool fin = flags & kStreamFlagFin;

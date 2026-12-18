@@ -17,6 +17,7 @@ proxygen_add_library(proxygen_transport_qmux_qmux_framer
     proxygen_http_codec_capsule_codec
     proxygen_http_codec_webtransport_webtransport_framer
     Folly::folly_expected
+    Folly::folly_function
     Folly::folly_io_iobuf
     Folly::folly_optional
     Folly::folly_utility

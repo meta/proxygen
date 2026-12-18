@@ -8,9 +8,8 @@
 
 #pragma once
 
-#include <functional>
-
 #include <folly/Expected.h>
+#include <folly/Function.h>
 #include <folly/Optional.h>
 #include <folly/Utility.h>
 #include <folly/io/IOBuf.h>
@@ -77,13 +76,15 @@ using QmuxErrorCode = CapsuleCodec::ErrorCode;
 // Called when the STREAM frame has an OFF flag. Returns true if the offset
 // is valid (i.e., contiguous with prior data on the same stream).
 // Arguments: streamId, offset
-using OffsetValidator = std::function<bool(uint64_t streamId, uint64_t offset)>;
+using OffsetValidator =
+    folly::Function<bool(uint64_t streamId, uint64_t offset)>;
 
 folly::Expected<WTStreamCapsule, QmuxErrorCode> parseStream(
     folly::io::Cursor& cursor,
     uint8_t flags,
     size_t length,
-    const OffsetValidator& validateOffset = nullptr);
+    folly::FunctionRef<bool(uint64_t streamId, uint64_t offset)>
+        validateOffset = {});
 
 folly::Expected<QxConnectionClose, QmuxErrorCode> parseConnectionClose(
     folly::io::Cursor& cursor, size_t length, bool isAppError);
