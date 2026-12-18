@@ -18,14 +18,12 @@
 #include <ostream>
 #include <sstream>
 #include <sys/stat.h>
-#include <vector>
 
 using folly::IOBuf;
 using folly::StringPiece;
 using std::string;
 using std::stringstream;
 using std::unique_ptr;
-using std::vector;
 
 namespace {
 proxygen::HexFollyPrinter hexFollyPrinter;
@@ -33,7 +31,7 @@ proxygen::Hex16Printer hex16Printer;
 proxygen::ChainInfoPrinter chainInfoPrinter;
 proxygen::BinPrinter binPrinter;
 
-vector<proxygen::IOBufPrinter*> printers = {
+const std::array<proxygen::IOBufPrinter*, 4> printers = {
     &hexFollyPrinter, &hex16Printer, &chainInfoPrinter, &binPrinter};
 } // namespace
 

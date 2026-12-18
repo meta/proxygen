@@ -134,9 +134,7 @@ class URL {
     if (port_ == 0) {
       return host_;
     }
-    std::stringstream ss;
-    ss << host_ << ":" << port_;
-    return ss.str();
+    return host_ + ':' + std::to_string(port_);
   }
 
   [[nodiscard]] std::string getHostAndPortOmitDefault() const noexcept {
@@ -144,9 +142,7 @@ class URL {
     if (defaultPort) {
       return host_;
     }
-    std::stringstream ss;
-    ss << host_ << ":" << port_;
-    return ss.str();
+    return host_ + ':' + std::to_string(port_);
   }
 
   [[nodiscard]] const std::string& getPath() const noexcept {
