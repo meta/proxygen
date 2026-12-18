@@ -9,6 +9,7 @@
 #include <proxygen/lib/http/codec/webtransport/WebTransportFramer.h>
 
 #include <array>
+#include <optional>
 
 #include <folly/Utility.h>
 #include <folly/io/Cursor.h>
@@ -312,13 +313,13 @@ void writeFrameHeader(folly::IOBufQueue& queue,
 // Helper to calculate the capsule size based on varint encoding + actual
 // payload size for string fields
 template <const size_t N, const size_t M>
-folly::Expected<uint64_t, quic::QuicError> getCapsuleSize(
-    std::array<uint64_t, N> varints, std::array<uint64_t, M> lengths = {}) {
+std::optional<uint64_t> getCapsuleSize(std::array<uint64_t, N> varints,
+                                       std::array<uint64_t, M> lengths = {}) {
   size_t size = 0;
   for (auto v : varints) {
     auto res = quic::getQuicIntegerSize(v);
     if (!res) {
-      return folly::makeUnexpected(res.error());
+      return std::nullopt;
     }
     size += *res;
   }
@@ -349,15 +350,11 @@ WriteResult writeWTResetStream(folly::IOBufQueue& queue,
   auto capsuleLen = getCapsuleSize<3, 0>(
       {capsule.streamId, capsule.appProtocolErrorCode, capsule.reliableSize},
       {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
-  writeFrameHeader(queue,
-                   protocol,
-                   FrameType::RESET_STREAM,
-                   size,
-                   error,
-                   capsuleLen.value());
+  writeFrameHeader(
+      queue, protocol, FrameType::RESET_STREAM, size, error, *capsuleLen);
   writeVarint(queue, capsule.streamId, size, error);
   writeVarint(queue, capsule.appProtocolErrorCode, size, error);
   writeVarint(queue, capsule.reliableSize, size, error);
@@ -371,15 +368,11 @@ WriteResult writeWTStopSending(folly::IOBufQueue& queue,
   bool error = false;
   auto capsuleLen = getCapsuleSize<2, 0>(
       {capsule.streamId, capsule.appProtocolErrorCode}, {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
-  writeFrameHeader(queue,
-                   protocol,
-                   FrameType::STOP_SENDING,
-                   size,
-                   error,
-                   capsuleLen.value());
+  writeFrameHeader(
+      queue, protocol, FrameType::STOP_SENDING, size, error, *capsuleLen);
   writeVarint(queue, capsule.streamId, size, error);
   writeVarint(queue, capsule.appProtocolErrorCode, size, error);
   return error ? std::nullopt : std::make_optional(size);
@@ -401,11 +394,10 @@ WriteResult writeWTStream(folly::IOBufQueue& queue,
   } else {
     // WT capsule: type + capsuleLen + streamId + data
     auto capsuleLen = getCapsuleSize<1, 1>({capsule.streamId}, {dataLen});
-    if (capsuleLen.hasError()) {
+    if (!capsuleLen) {
       return std::nullopt;
     }
-    writeFrameHeader(
-        queue, protocol, frameType, size, error, capsuleLen.value());
+    writeFrameHeader(queue, protocol, frameType, size, error, *capsuleLen);
     writeVarint(queue, capsule.streamId, size, error);
   }
   if (dataLen > 0) {
@@ -421,11 +413,11 @@ WriteResult writeWTMaxData(folly::IOBufQueue& queue,
   size_t size = 0;
   bool error = false;
   auto capsuleLen = getCapsuleSize<1, 0>({capsule.maximumData}, {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
   writeFrameHeader(
-      queue, protocol, FrameType::MAX_DATA, size, error, capsuleLen.value());
+      queue, protocol, FrameType::MAX_DATA, size, error, *capsuleLen);
   writeVarint(queue, capsule.maximumData, size, error);
   return error ? std::nullopt : std::make_optional(size);
 }
@@ -437,15 +429,11 @@ WriteResult writeWTMaxStreamData(folly::IOBufQueue& queue,
   bool error = false;
   auto capsuleLen =
       getCapsuleSize<2, 0>({capsule.streamId, capsule.maximumStreamData}, {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
-  writeFrameHeader(queue,
-                   protocol,
-                   FrameType::MAX_STREAM_DATA,
-                   size,
-                   error,
-                   capsuleLen.value());
+  writeFrameHeader(
+      queue, protocol, FrameType::MAX_STREAM_DATA, size, error, *capsuleLen);
   writeVarint(queue, capsule.streamId, size, error);
   writeVarint(queue, capsule.maximumStreamData, size, error);
   return error ? std::nullopt : std::make_optional(size);
@@ -458,11 +446,11 @@ WriteResult writeWTMaxStreams(folly::IOBufQueue& queue,
   size_t size = 0;
   bool error = false;
   auto capsuleLen = getCapsuleSize<1, 0>({capsule.maximumStreams}, {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
   auto type = isBidi ? FrameType::MAX_STREAMS_BIDI : FrameType::MAX_STREAMS_UNI;
-  writeFrameHeader(queue, protocol, type, size, error, capsuleLen.value());
+  writeFrameHeader(queue, protocol, type, size, error, *capsuleLen);
   writeVarint(queue, capsule.maximumStreams, size, error);
   return error ? std::nullopt : std::make_optional(size);
 }
@@ -473,15 +461,11 @@ WriteResult writeWTDataBlocked(folly::IOBufQueue& queue,
   size_t size = 0;
   bool error = false;
   auto capsuleLen = getCapsuleSize<1, 0>({capsule.maximumData}, {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
-  writeFrameHeader(queue,
-                   protocol,
-                   FrameType::DATA_BLOCKED,
-                   size,
-                   error,
-                   capsuleLen.value());
+  writeFrameHeader(
+      queue, protocol, FrameType::DATA_BLOCKED, size, error, *capsuleLen);
   writeVarint(queue, capsule.maximumData, size, error);
   return error ? std::nullopt : std::make_optional(size);
 }
@@ -493,7 +477,7 @@ WriteResult writeWTStreamDataBlocked(folly::IOBufQueue& queue,
   bool error = false;
   auto capsuleLen =
       getCapsuleSize<2, 0>({capsule.streamId, capsule.maximumStreamData}, {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
   writeFrameHeader(queue,
@@ -501,7 +485,7 @@ WriteResult writeWTStreamDataBlocked(folly::IOBufQueue& queue,
                    FrameType::STREAM_DATA_BLOCKED,
                    size,
                    error,
-                   capsuleLen.value());
+                   *capsuleLen);
   writeVarint(queue, capsule.streamId, size, error);
   writeVarint(queue, capsule.maximumStreamData, size, error);
   return error ? std::nullopt : std::make_optional(size);
@@ -514,12 +498,12 @@ WriteResult writeWTStreamsBlocked(folly::IOBufQueue& queue,
   size_t size = 0;
   bool error = false;
   auto capsuleLen = getCapsuleSize<1, 0>({capsule.maximumStreams}, {});
-  if (capsuleLen.hasError()) {
+  if (!capsuleLen) {
     return std::nullopt;
   }
   auto type =
       isBidi ? FrameType::STREAMS_BLOCKED_BIDI : FrameType::STREAMS_BLOCKED_UNI;
-  writeFrameHeader(queue, protocol, type, size, error, capsuleLen.value());
+  writeFrameHeader(queue, protocol, type, size, error, *capsuleLen);
   writeVarint(queue, capsule.maximumStreams, size, error);
   return error ? std::nullopt : std::make_optional(size);
 }
@@ -539,11 +523,11 @@ WriteResult writeDatagram(folly::IOBufQueue& queue,
   } else {
     // WT capsule: type + capsuleLen + data
     auto capsuleLen = getCapsuleSize<0, 1>({}, {dataLen});
-    if (capsuleLen.hasError()) {
+    if (!capsuleLen) {
       return std::nullopt;
     }
     writeFrameHeader(
-        queue, protocol, FrameType::DATAGRAM, size, error, capsuleLen.value());
+        queue, protocol, FrameType::DATAGRAM, size, error, *capsuleLen);
   }
   if (dataLen > 0) {
     queue.append(capsule.httpDatagramPayload->clone());

@@ -110,7 +110,8 @@ PeelOutcome peelTransportParams(folly::IOBufQueue& buf) {
   }
 
   auto parsed = parseTransportParams(cursor, payloadLen);
-  if (!parsed) {
+  auto* params = parsed.get_pointer();
+  if (!params) {
     out.status = PeelStatus::Error;
     out.errorMsg =
         fmt::format("failed to parse QX_TRANSPORT_PARAMETERS payload: {}",
@@ -139,7 +140,7 @@ PeelOutcome peelTransportParams(folly::IOBufQueue& buf) {
   }
 
   out.status = PeelStatus::GotParams;
-  out.params = std::move(*parsed);
+  out.params = std::move(*params);
   return out;
 }
 

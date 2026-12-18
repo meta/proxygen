@@ -124,13 +124,12 @@ void QmuxCodec::onIngress(std::unique_ptr<folly::IOBuf> data) {
         uint8_t flags = static_cast<uint8_t>(frameType & 0x07);
         auto result =
             parseStream(cursor, flags, recordRemaining, offsetValidator_);
-        if (!result) {
-          connError_ = result.error();
-          callback_->onConnectionError(result.error());
-          return;
+        auto* frame = result.get_pointer();
+        if (!frame) {
+          QMUX_REPORT_AND_RETURN(result.error());
         }
         recordRemaining -= (cursor - cursorBefore);
-        callback_->onStream(std::move(*result));
+        callback_->onStream(std::move(*frame));
         continue;
       }
 
@@ -149,185 +148,169 @@ void QmuxCodec::onIngress(std::unique_ptr<folly::IOBuf> data) {
 
         if (frameType == qval(QmuxFrameType::QX_TRANSPORT_PARAMS)) {
           auto result = parseTransportParams(cursor, payloadLen);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= payloadLen;
-          callback_->onTransportParameters(std::move(*result));
+          callback_->onTransportParameters(std::move(*frame));
         } else if (frameType == qval(QmuxFrameType::DATAGRAM)) {
           auto result = proxygen::parseDatagram(cursor, payloadLen);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= payloadLen;
-          callback_->onDatagram(std::move(*result));
+          callback_->onDatagram(std::move(*frame));
         }
         continue;
       }
 
       if (frameType == qval(QmuxFrameType::DATAGRAM_NO_LEN)) {
         auto result = proxygen::parseDatagram(cursor, recordRemaining);
-        if (!result) {
-          connError_ = result.error();
-          callback_->onConnectionError(result.error());
-          return;
+        auto* frame = result.get_pointer();
+        if (!frame) {
+          QMUX_REPORT_AND_RETURN(result.error());
         }
         recordRemaining = 0;
-        callback_->onDatagram(std::move(*result));
+        callback_->onDatagram(std::move(*frame));
         continue;
       }
 
       switch (frameType) {
         case qval(QmuxFrameType::RESET_STREAM): {
           auto result = proxygen::parseWTResetStream(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onResetStream(std::move(*result));
+          callback_->onResetStream(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::STOP_SENDING): {
           auto result = proxygen::parseWTStopSending(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onStopSending(std::move(*result));
+          callback_->onStopSending(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::MAX_DATA): {
           auto result = proxygen::parseWTMaxData(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onMaxData(std::move(*result));
+          callback_->onMaxData(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::MAX_STREAM_DATA): {
           auto result = proxygen::parseWTMaxStreamData(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onMaxStreamData(std::move(*result));
+          callback_->onMaxStreamData(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::MAX_STREAMS_BIDI): {
           auto result = proxygen::parseWTMaxStreams(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onMaxStreamsBidi(std::move(*result));
+          callback_->onMaxStreamsBidi(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::MAX_STREAMS_UNI): {
           auto result = proxygen::parseWTMaxStreams(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onMaxStreamsUni(std::move(*result));
+          callback_->onMaxStreamsUni(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::DATA_BLOCKED): {
           auto result = proxygen::parseWTDataBlocked(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onDataBlocked(std::move(*result));
+          callback_->onDataBlocked(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::STREAM_DATA_BLOCKED): {
           auto result =
               proxygen::parseWTStreamDataBlocked(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onStreamDataBlocked(std::move(*result));
+          callback_->onStreamDataBlocked(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::STREAMS_BLOCKED_BIDI): {
           auto result =
               proxygen::parseWTStreamsBlocked(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onStreamsBlockedBidi(std::move(*result));
+          callback_->onStreamsBlockedBidi(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::STREAMS_BLOCKED_UNI): {
           auto result =
               proxygen::parseWTStreamsBlocked(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onStreamsBlockedUni(std::move(*result));
+          callback_->onStreamsBlockedUni(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::QX_PING): {
           auto result = parsePing(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onPing(std::move(*result));
+          callback_->onPing(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::QX_PONG): {
           auto result = parsePing(cursor, recordRemaining);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onPong(std::move(*result));
+          callback_->onPong(std::move(*frame));
           continue;
         }
         case qval(QmuxFrameType::CONNECTION_CLOSE):
         case qval(QmuxFrameType::CONNECTION_CLOSE_APP): {
           bool isApp = (frameType == qval(QmuxFrameType::CONNECTION_CLOSE_APP));
           auto result = parseConnectionClose(cursor, recordRemaining, isApp);
-          if (!result) {
-            connError_ = result.error();
-            callback_->onConnectionError(result.error());
-            return;
+          auto* frame = result.get_pointer();
+          if (!frame) {
+            QMUX_REPORT_AND_RETURN(result.error());
           }
           recordRemaining -= (cursor - cursorBefore);
-          callback_->onConnectionClose(std::move(*result));
+          callback_->onConnectionClose(std::move(*frame));
           continue;
         }
         default:
