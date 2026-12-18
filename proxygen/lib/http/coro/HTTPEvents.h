@@ -13,6 +13,7 @@
 #include <folly/coro/Task.h>
 #include <folly/io/IOBuf.h>
 #include <folly/logging/xlog.h>
+#include <memory>
 #include <proxygen/lib/http/HTTPHeaderSize.h>
 #include <proxygen/lib/http/HTTPMessage.h>
 #include <quic/common/BufUtil.h>
@@ -225,7 +226,7 @@ struct HTTPBodyEvent {
         event.trailers.reset();
         break;
       case SUSPEND:
-        event.resume.~Task<TimedBaton::Status>();
+        std::destroy_at(&event.resume);
         break;
       case PADDING:
         // Nothing special to clean up a uint16_t
