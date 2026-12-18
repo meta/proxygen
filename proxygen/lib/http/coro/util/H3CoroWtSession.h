@@ -61,7 +61,7 @@ class H3CoroWtSession {
 
   struct H3ConnectStreamCb : proxygen::H3ConnectStreamCallback {
     using proxygen::H3ConnectStreamCallback::H3ConnectStreamCallback;
-    CancellableBaton waitForEvent;
+    CancellableEvent waitForEvent;
     // set while the read loop runs
     HTTPSourceHolder* ingress{nullptr};
     std::chrono::milliseconds readTimeout{0};

@@ -132,4 +132,31 @@ TEST(CancellableBatonTest, PostBeforeTimeoutExpires) {
   EXPECT_EQ(evb.timer().count(), 0);
 }
 
+TEST(CancellableEventTest, SignalResetAndCancel) {
+  folly::ManualExecutor executor;
+  detail::CancellableEvent event;
+
+  // signalled before ::wait => ready immediately
+  event.signal();
+  auto fut = co_withExecutor(&executor, event.wait()).startInlineUnsafe();
+  EXPECT_TRUE(fut.isReady());
+
+  // ::reset re-arms; waits until signalled
+  event.reset();
+  fut = co_withExecutor(&executor, event.wait()).startInlineUnsafe();
+  executor.drain();
+  EXPECT_FALSE(fut.isReady());
+  event.signal();
+  executor.drain();
+  EXPECT_TRUE(fut.hasValue());
+
+  // cancellation from another thread wakes the waiter
+  event.reset();
+  folly::CancellationSource cs;
+  auto t = std::thread([&]() { cs.requestCancellation(); });
+  folly::coro::blockingWait(
+      folly::coro::co_withCancellation(cs.getToken(), event.wait()), &executor);
+  t.join();
+}
+
 } // namespace proxygen::coro::test

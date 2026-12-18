@@ -57,7 +57,7 @@ struct WtStreamManagerEgressCallback : WtStreamManager::EgressCallback {
   void eventsAvailable() noexcept override {
     waitForEvent.signal();
   }
-  CancellableBaton waitForEvent;
+  CancellableEvent waitForEvent;
 };
 
 struct EgressSource : HTTPStreamSource {
