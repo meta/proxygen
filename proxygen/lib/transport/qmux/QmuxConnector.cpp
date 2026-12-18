@@ -143,44 +143,6 @@ PeelOutcome peelTransportParams(folly::IOBufQueue& buf) {
   return out;
 }
 
-folly::coro::Task<QxTransportParams> readPeerTransportParams(
-    QmuxTransport& transport,
-    folly::IOBufQueue& ingressBuf,
-    std::chrono::milliseconds timeout) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (true) {
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-    if (remaining <= std::chrono::milliseconds::zero()) {
-      co_yield co_error(
-          std::runtime_error("timed out waiting for QX_TRANSPORT_PARAMETERS"));
-    }
-
-    auto readRes = co_await folly::coro::co_awaitTry(
-        transport.read(ingressBuf,
-                       /*minReadSize=*/1,
-                       /*newAllocationSize=*/4096,
-                       remaining));
-    if (readRes.hasException()) {
-      co_yield co_error(readRes.exception());
-    }
-    const bool eof = (*readRes == 0);
-
-    auto outcome = peelTransportParams(ingressBuf);
-    if (outcome.status == PeelStatus::Error) {
-      co_yield co_error(std::runtime_error(outcome.errorMsg));
-    }
-    if (outcome.status == PeelStatus::GotParams) {
-      co_return std::move(outcome.params);
-    }
-    if (eof) {
-      co_yield co_error(
-          std::runtime_error("peer EOF before QX_TRANSPORT_PARAMETERS"));
-    }
-  }
-}
-
 } // namespace
 
 namespace proxygen::qmux {
@@ -230,29 +192,60 @@ folly::coro::Task<QmuxSession::Ptr> QmuxConnector::connect(
   //    timeout. peelTransportParams trims the TP frame and rewraps any
   //    same-record trailing bytes so they parse cleanly downstream.
   folly::IOBufQueue ingressBuf{folly::IOBufQueue::cacheChainLength()};
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto readFailed = [](folly::exception_wrapper ex) {
+    XLOG(ERR) << "QmuxConnector: TP read failed: " << ex;
+    return co_error(std::move(ex));
+  };
+  QxTransportParams peerParams;
+  while (true) {
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+    if (remaining <= std::chrono::milliseconds::zero()) {
+      co_yield readFailed(
+          std::runtime_error("timed out waiting for QX_TRANSPORT_PARAMETERS"));
+    }
 
-  auto peerParams = co_await folly::coro::co_awaitTry(
-      readPeerTransportParams(*transport, ingressBuf, timeout));
-  if (peerParams.hasException()) {
-    XLOG(ERR) << "QmuxConnector: TP read failed: " << peerParams.exception();
-    co_yield co_error(peerParams.exception());
+    auto readRes = co_await folly::coro::co_awaitTry(
+        transport->read(ingressBuf,
+                        /*minReadSize=*/1,
+                        /*newAllocationSize=*/4096,
+                        remaining));
+    if (readRes.hasException()) {
+      co_yield readFailed(std::move(readRes.exception()));
+    }
+    const bool eof = (*readRes == 0);
+
+    auto outcome = peelTransportParams(ingressBuf);
+    if (outcome.status == PeelStatus::Error) {
+      co_yield readFailed(std::runtime_error(outcome.errorMsg));
+    }
+    if (outcome.status == PeelStatus::GotParams) {
+      peerParams = std::move(outcome.params);
+      break;
+    }
+    if (eof) {
+      co_yield readFailed(
+          std::runtime_error("peer EOF before QX_TRANSPORT_PARAMETERS"));
+    }
   }
 
   // 3) Construct the session, forwarding any post-TP bytes as initialIngress.
-  auto wtConfig = makeWtConfig(selfParams, *peerParams);
+  auto wtConfig = makeWtConfig(selfParams, peerParams);
   auto initialIngress = ingressBuf.empty() ? nullptr : ingressBuf.move();
-  const uint64_t peerMaxRecordSize = peerParams->maxRecordSize;
+  const uint64_t peerMaxRecordSize = peerParams.maxRecordSize;
 
   // The minimum of the two advertised values, where 0 means "no advertised
   // limit".
   uint64_t effectiveMaxIdleTimeoutMs = 0;
-  if (selfParams.maxIdleTimeout > 0 && peerParams->maxIdleTimeout > 0) {
+  if (selfParams.maxIdleTimeout > 0 && peerParams.maxIdleTimeout > 0) {
     effectiveMaxIdleTimeoutMs =
-        std::min(selfParams.maxIdleTimeout, peerParams->maxIdleTimeout);
+        std::min(selfParams.maxIdleTimeout, peerParams.maxIdleTimeout);
   } else if (selfParams.maxIdleTimeout > 0) {
     effectiveMaxIdleTimeoutMs = selfParams.maxIdleTimeout;
   } else {
-    effectiveMaxIdleTimeoutMs = peerParams->maxIdleTimeout;
+    effectiveMaxIdleTimeoutMs = peerParams.maxIdleTimeout;
   }
 
   co_return std::make_shared<QmuxSession>(std::move(executor),

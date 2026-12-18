@@ -10,12 +10,16 @@
 
 #include <folly/coro/Task.h>
 #include <folly/io/IOBufQueue.h>
+#include <folly/io/async/AsyncSocketException.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/portability/GTest.h>
 #include <proxygen/lib/http/coro/transport/test/TestCoroTransport.h>
 #include <proxygen/lib/transport/qmux/FollyQmuxTransport.h>
 #include <proxygen/lib/transport/qmux/QmuxFramer.h>
 #include <quic/common/events/QuicFollyExecutorImpl.h>
+
+#include <stdexcept>
+#include <string_view>
 
 using namespace proxygen;
 using namespace proxygen::qmux;
@@ -100,6 +104,14 @@ folly::coro::Task<void> connectAndCapture(
   *done = true;
 }
 
+void expectRuntimeError(const folly::Try<QmuxSession::Ptr>& result,
+                        std::string_view message) {
+  ASSERT_TRUE(result.hasException());
+  const auto* ex = result.exception().get_exception<std::runtime_error>();
+  ASSERT_NE(ex, nullptr) << result.exception().what();
+  EXPECT_EQ(std::string_view(ex->what()), message);
+}
+
 class QmuxConnectorTest : public ::testing::Test {
  protected:
   void drain(int budgetMs = 50) {
@@ -182,7 +194,7 @@ TEST_F(QmuxConnectorTest, Connect_FailsOnEofBeforeTPs) {
   transport->addReadEvent(/*ev=*/nullptr, /*eof=*/true);
 
   auto result = runConnector(std::move(transport));
-  ASSERT_TRUE(result.hasException());
+  expectRuntimeError(result, "peer EOF before QX_TRANSPORT_PARAMETERS");
 }
 
 // 4) Peer sends a CONNECTION_CLOSE in place of TPs => the connector errors,
@@ -193,19 +205,24 @@ TEST_F(QmuxConnectorTest, Connect_FailsOnConnectionCloseBeforeTPs) {
   transport->addReadEvent(connectionCloseRecord(), /*eof=*/false);
 
   auto result = runConnector(std::move(transport));
-  ASSERT_TRUE(result.hasException());
+  expectRuntimeError(result, "first frame must be QX_TRANSPORT_PARAMETERS");
 }
 
-// 5) Peer never sends TPs => the connector times out.
+// 5) Peer never sends TPs => the transport's read times out, and the connector
+//    passes the transport's exception through unchanged.
 TEST_F(QmuxConnectorTest, Connect_FailsOnTimeout) {
   auto state = std::make_unique<TestCoroTransport::State>();
   auto transport = std::make_unique<TestCoroTransport>(&evb_, state.get());
-  // No reads queued; the connector will park on transport->read() and the
-  // timeout should fire.
+  // No reads queued; the connector parks on transport->read() until the read's
+  // own timeout fires.
 
   auto result =
       runConnector(std::move(transport), std::chrono::milliseconds(20));
   ASSERT_TRUE(result.hasException());
+  const auto* ex =
+      result.exception().get_exception<folly::AsyncSocketException>();
+  ASSERT_NE(ex, nullptr) << result.exception().what();
+  EXPECT_EQ(ex->getType(), folly::AsyncSocketException::TIMED_OUT);
 }
 
 // 6) Peer crams TPs + PING into the same record. The connector swaps the
@@ -236,4 +253,57 @@ TEST_F(QmuxConnectorTest, Connect_HandsOffSameRecordFrames) {
   // Clean shutdown.
   rawTransport->addReadEvent(nullptr, /*eof=*/true);
   drain();
+}
+
+// 7) The timeout is spent once our TPs are written => the connector fails on
+//    its own deadline without calling read(). Transports treat a 0 ms read
+//    timeout as no timeout, so connect() must fail before issuing that read.
+TEST_F(QmuxConnectorTest, Connect_FailsWithNoTimeLeftToRead) {
+  auto state = std::make_unique<TestCoroTransport::State>();
+  auto transport = std::make_unique<TestCoroTransport>(&evb_, state.get());
+
+  auto result =
+      runConnector(std::move(transport), std::chrono::milliseconds::zero());
+  expectRuntimeError(result, "timed out waiting for QX_TRANSPORT_PARAMETERS");
+  EXPECT_FALSE(state->writeEvents.empty());
+}
+
+// 8) The peer's TP record arrives split across two reads => the connector
+//    reads again instead of failing, then succeeds.
+TEST_F(QmuxConnectorTest, Connect_SucceedsWithTPsSplitAcrossReads) {
+  auto state = std::make_unique<TestCoroTransport::State>();
+  auto transport = std::make_unique<TestCoroTransport>(&evb_, state.get());
+  auto* rawTransport = transport.get();
+  auto record = tpRecord(samplePeerParams());
+  const auto bytes = record->coalesce();
+  const size_t splitAt = bytes.size() - 1;
+  transport->addReadEvent(folly::IOBuf::copyBuffer(bytes.data(), splitAt),
+                          /*eof=*/false);
+
+  folly::Try<QmuxSession::Ptr> result;
+  bool done = false;
+  co_withExecutor(executor_.get(),
+                  connectAndCapture(executor_,
+                                    WtDir::Client,
+                                    sampleSelfParams(),
+                                    std::make_unique<FollyQmuxTransport>(
+                                        std::move(transport)),
+                                    std::chrono::seconds(5),
+                                    &result,
+                                    &done))
+      .start();
+  drain(20);
+  // TestCoroTransport::read returns every queued event in one call, so the
+  // rest of the record is queued only after the first part has been read.
+  EXPECT_TRUE(state->readEvents.empty());
+  ASSERT_FALSE(done) << "connector finished on a partial TP record";
+
+  rawTransport->addReadEvent(
+      folly::IOBuf::copyBuffer(bytes.data() + splitAt, bytes.size() - splitAt),
+      /*eof=*/false);
+  while (!done) {
+    drain(20);
+  }
+  ASSERT_FALSE(result.hasException()) << result.exception().what();
+  EXPECT_NE(result.value(), nullptr);
 }
