@@ -123,7 +123,9 @@ class HTTPSession
                       size_t receiveSessionWindowSize) override;
 
   /**
-   * Set outgoing settings for this session
+   * Set outgoing settings for this session. Lowering MAX_CONCURRENT_STREAMS
+   * on an active downstream HTTP/2 session may initiate a retained-transaction
+   * drain before the updated settings are sent to the peer.
    */
   void setEgressSettings(const SettingsList& inSettings) override;
 
@@ -825,6 +827,7 @@ class HTTPSession
   bool maybeResumePausedPipelinedTransaction(size_t oldStreamCount,
                                              uint32_t txnSeqn);
 
+  void enforceRetainedTransactionLimit();
   void incrementOutgoingStreams(HTTPTransaction* txn);
   void incrementIncomingStreams(HTTPTransaction* txn);
 

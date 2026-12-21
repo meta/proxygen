@@ -50,6 +50,8 @@ class TLHTTPSessionStats : public HTTPSessionStats {
   void recordResetsInInterval(int64_t quantity) noexcept override;
   void recordResetsRateLimited() noexcept override;
   void recordReadPerLoopLimitExceeded() noexcept override;
+  void recordRetainedTransactionLimitDrainStarted() noexcept override;
+  void recordRetainedTransactionLimitForcedGoaway() noexcept override;
 
   StatsWrapper::TLCounter txnsOpen;
   StatsWrapper::TLCounter pendingBufferedReadBytes;
@@ -83,6 +85,8 @@ class TLHTTPSessionStats : public HTTPSessionStats {
   StatsWrapper::TLHistogram headersInInterval;
   StatsWrapper::TLHistogram resetsInInterval;
   StatsWrapper::TLTimeseries readsPerLoopExceeded;
+  StatsWrapper::TLTimeseries retainedTransactionLimitDrainStarted;
+  StatsWrapper::TLTimeseries retainedTransactionLimitForcedGoaway;
 };
 
 } // namespace proxygen

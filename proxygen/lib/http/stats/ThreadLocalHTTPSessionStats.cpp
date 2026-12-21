@@ -92,7 +92,13 @@ TLHTTPSessionStats::TLHTTPSessionStats(const std::string& prefix)
                        99,
                        100),
       readsPerLoopExceeded(prefix + "_reads_per_loop_exceeded_limit",
-                           facebook::fb303::SUM) {
+                           facebook::fb303::SUM),
+      retainedTransactionLimitDrainStarted(
+          prefix + "_retained_transaction_limit_drain_started",
+          facebook::fb303::SUM),
+      retainedTransactionLimitForcedGoaway(
+          prefix + "_retained_transaction_limit_forced_goaway",
+          facebook::fb303::SUM) {
 }
 
 void TLHTTPSessionStats::recordTransactionOpened() noexcept {
@@ -222,6 +228,14 @@ void TLHTTPSessionStats::recordResetsRateLimited() noexcept {
 
 void TLHTTPSessionStats::recordReadPerLoopLimitExceeded() noexcept {
   readsPerLoopExceeded.add(1);
+}
+
+void TLHTTPSessionStats::recordRetainedTransactionLimitDrainStarted() noexcept {
+  retainedTransactionLimitDrainStarted.add(1);
+}
+
+void TLHTTPSessionStats::recordRetainedTransactionLimitForcedGoaway() noexcept {
+  retainedTransactionLimitForcedGoaway.add(1);
 }
 
 } // namespace proxygen

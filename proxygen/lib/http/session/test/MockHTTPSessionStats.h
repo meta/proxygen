@@ -106,6 +106,14 @@ class MockHTTPSessionStats : public DummyHTTPSessionStats {
     _recordIngressGetRequestWithBody();
   }
   MOCK_METHOD(void, _recordIngressGetRequestWithBody, ());
+  MOCK_METHOD(void,
+              recordRetainedTransactionLimitDrainStarted,
+              (),
+              (noexcept, override));
+  MOCK_METHOD(void,
+              recordRetainedTransactionLimitForcedGoaway,
+              (),
+              (noexcept, override));
 };
 
 class FakeSessionStats : public DummyHTTPSessionStats {

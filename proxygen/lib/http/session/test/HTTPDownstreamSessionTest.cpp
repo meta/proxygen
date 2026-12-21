@@ -20,11 +20,13 @@
 #include <proxygen/lib/http/codec/HTTPCodecFactory.h>
 #include <proxygen/lib/http/codec/test/TestUtils.h>
 #include <proxygen/lib/http/codec/webtransport/WebTransportFramer.h>
+#include <proxygen/lib/http/connpool/SessionPool.h>
 #include <proxygen/lib/http/observer/HTTPSessionObserverInterface.h>
 #include <proxygen/lib/http/session/HTTPDirectResponseHandler.h>
 #include <proxygen/lib/http/session/HTTPDownstreamSession.h>
 #include <proxygen/lib/http/session/HTTPErrorPage.h>
 #include <proxygen/lib/http/session/HTTPSession.h>
+#include <proxygen/lib/http/session/HTTPUpstreamSession.h>
 #include <proxygen/lib/http/session/test/HTTPSessionMocks.h>
 #include <proxygen/lib/http/session/test/HTTPSessionTest.h>
 #include <proxygen/lib/http/session/test/HTTPTransactionMocks.h>
@@ -2865,6 +2867,480 @@ TEST_F(HTTP2DownstreamSessionTest, SameReadContinuationRespectsStreamLimit) {
   handler->sendReplyWithBody(200, 100);
   eventBase_.loop();
   EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  cleanup();
+}
+
+class HTTP2RetainedStreamTest : public HTTP2DownstreamSessionTest {
+ public:
+  void SetUp() override {
+    HTTP2DownstreamSessionTest::SetUp();
+    httpSession_->setSessionStats(&stats_);
+    httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 1}});
+    EXPECT_CALL(mockController_, getGracefulShutdownTimeout())
+        .WillRepeatedly(Return(milliseconds(5000)));
+    clientCodec_->setCallback(&peer_);
+    ON_CALL(peer_, onSettings(_)).WillByDefault([this](const SettingsList&) {
+      clientCodec_->generateSettingsAck(requests_);
+    });
+    EXPECT_CALL(peer_, onAbort(_, ErrorCode::REFUSED_STREAM)).Times(0);
+  }
+
+  void runReady() {
+    do {
+      eventBase_.loopOnce(EVLOOP_NONBLOCK);
+    } while (eventBase_.getNumLoopCallbacks() > 0);
+  }
+
+  void exchange() {
+    flushRequests();
+    runReady();
+    parseOutput(*clientCodec_);
+  }
+
+  std::unique_ptr<StrictMock<MockHTTPHandler>> earlyResponse() {
+    auto handler = addSimpleStrictHandler();
+    handler->expectHeaders([raw = handler.get()](auto&&) {
+      HTTPMessage response;
+      response.setStatusCode(200);
+      raw->txn_->sendHeadersWithEOM(response);
+    });
+    return handler;
+  }
+
+  NiceMock<MockHTTPCodecCallback> peer_;
+  NiceMock<MockHTTPSessionStats> stats_;
+};
+
+TEST_F(HTTP2RetainedStreamTest, RetainedStreamsBoundSameReadContinuations) {
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitDrainStarted()).Times(1);
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitForcedGoaway()).Times(1);
+  std::vector<std::unique_ptr<StrictMock<MockHTTPHandler>>> handlers;
+  for (size_t i = 0; i < 3; ++i) {
+    handlers.push_back(earlyResponse());
+  }
+  EXPECT_CALL(peer_, onGoaway(http2::kMaxStreamID, ErrorCode::NO_ERROR, _));
+  EXPECT_CALL(peer_, onGoaway(5, ErrorCode::NO_ERROR, _));
+  size_t continuations = 0;
+  EXPECT_CALL(peer_, onGenerateFrameHeader(_, _, _, _)).Times(AnyNumber());
+  EXPECT_CALL(
+      peer_,
+      onGenerateFrameHeader(_, uint8_t(http2::FrameType::CONTINUATION), _, _))
+      .WillRepeatedly([&](auto, auto, auto, auto) { ++continuations; });
+  for (size_t i = 0; i < 30; ++i) {
+    sendRequest(getBigGetRequest("/retained"), false);
+  }
+  auto ingress = requests_.move();
+  for (size_t i = 0; i < 30; ++i) {
+    sendRequest("/ignored", 0, false);
+  }
+  ASSERT_GT(requests_.chainLength(), 0);
+  ingress->coalesce();
+  EXPECT_CALL(infoCb_, onRead(_, _, _)).Times(AnyNumber());
+  EXPECT_CALL(infoCb_, onRead(_, ingress->length(), HTTPCodec::NoStream))
+      .RetiresOnSaturation();
+  transport_->addMovableReadEvent(std::move(ingress), milliseconds(0));
+  transport_->startReadEvents();
+  runReady();
+  parseOutput(*clientCodec_);
+  EXPECT_GT(continuations, 0);
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 3);
+
+  // Send the pre-encoded requests after both GOAWAYs, bypassing the client's
+  // normal refusal to generate new streams after GOAWAY.
+  HTTPHeaders trailers;
+  trailers.add("x-finished", "yes");
+  handlers.front()->expectTrailers();
+  handlers.front()->expectEOM();
+  handlers.front()->expectDetachTransaction();
+  clientCodec_->generateTrailers(
+      requests_, handlers.front()->txn_->getID(), trailers);
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 2);
+  for (size_t i = 1; i < handlers.size(); ++i) {
+    handlers[i]->expectDetachTransaction();
+    handlers[i]->txn_->sendAbort();
+  }
+  runReady();
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, AlreadyDrainingBoundsFloodAndMalformedRequest) {
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 2}});
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitDrainStarted()).Times(0);
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitForcedGoaway()).Times(1);
+  std::vector<std::unique_ptr<StrictMock<MockHTTPHandler>>> handlers;
+  handlers.push_back(earlyResponse());
+  sendRequest("/before-drain", 0, false);
+  exchange();
+  for (size_t i = 1; i < 6; ++i) {
+    handlers.push_back(earlyResponse());
+  }
+  for (size_t i = 0; i < 20; ++i) {
+    sendRequest("/flood", 0, false);
+  }
+  auto flood = requests_.move();
+  auto malformed = getGetRequest("/malformed");
+  malformed.getHeaders().set("Host", " \xfa\r\n\r\n");
+  const auto malformedID = sendRequest(malformed);
+  auto afterFinalGoaway = requests_.move();
+  ASSERT_GT(afterFinalGoaway->computeChainDataLength(), 0);
+  EXPECT_CALL(mockController_, getParseErrorHandler(_, _, _)).Times(0);
+  EXPECT_CALL(peer_, onGoaway(http2::kMaxStreamID, ErrorCode::NO_ERROR, _));
+  EXPECT_CALL(peer_, onGoaway(11, ErrorCode::NO_ERROR, _));
+  httpSession_->enableDoubleGoawayDrain();
+  httpSession_->notifyPendingShutdown();
+  runReady();
+  parseOutput(*clientCodec_);
+  flood->coalesce();
+  EXPECT_CALL(infoCb_, onRead(_, _, _)).Times(AnyNumber());
+  EXPECT_CALL(infoCb_, onRead(_, flood->length(), HTTPCodec::NoStream))
+      .RetiresOnSaturation();
+  transport_->addMovableReadEvent(std::move(flood), milliseconds(0));
+  transport_->startReadEvents();
+  runReady();
+  parseOutput(*clientCodec_);
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 6);
+  EXPECT_CALL(mockController_, getRequestHandler(_, _)).Times(0);
+  EXPECT_CALL(peer_, onHeadersComplete(malformedID, _)).Times(0);
+  requests_.append(std::move(afterFinalGoaway));
+  flushRequests();
+  runReady();
+  EXPECT_EQ(onTransactionSymmetricCounter, 6);
+  EXPECT_TRUE(transport_->getWriteEvents()->empty());
+  parseOutput(*clientCodec_);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 2}});
+  for (auto& handler : handlers) {
+    handler->expectDetachTransaction();
+    handler->txn_->sendAbort();
+  }
+  runReady();
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, RetainedStreamsConnectSurvivesFinalGoaway) {
+  auto request = getGetRequest();
+  request.setMethod(HTTPMethod::CONNECT);
+  request.setURL("example.com:443");
+  std::vector<std::unique_ptr<StrictMock<MockHTTPHandler>>> handlers;
+  for (size_t i = 0; i < 3; ++i) {
+    handlers.push_back(earlyResponse());
+    sendRequest(request, false);
+    exchange();
+    EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  }
+  EXPECT_EQ(onTransactionSymmetricCounter, 3);
+  for (size_t i = 0; i < handlers.size(); ++i) {
+    handlers[i]->expectBody();
+    clientCodec_->generateBody(
+        requests_, 2 * i + 1, makeBuf(10), HTTPCodec::NoPadding, false);
+  }
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 3);
+  for (size_t i = 0; i < handlers.size(); ++i) {
+    handlers[i]->expectEOM();
+    handlers[i]->expectDetachTransaction();
+    clientCodec_->generateEOM(requests_, 2 * i + 1);
+  }
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, RetainedStreamsConnectSurvivesDrainTimeout) {
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitDrainStarted()).Times(1);
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitForcedGoaway()).Times(0);
+  EXPECT_CALL(mockController_, getGracefulShutdownTimeout())
+      .WillRepeatedly(Return(milliseconds(10)));
+  auto request = getGetRequest();
+  request.setMethod(HTTPMethod::CONNECT);
+  request.setURL("example.com:443");
+  auto a = earlyResponse();
+  auto b = earlyResponse();
+  sendRequest(request, false);
+  sendRequest(request, false);
+  EXPECT_CALL(peer_, onGoaway(http2::kMaxStreamID, ErrorCode::NO_ERROR, _));
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 2);
+  bool timerRan = false;
+  EXPECT_CALL(peer_, onGoaway(3, ErrorCode::NO_ERROR, _));
+  eventBase_.runAfterDelay(
+      [&] {
+        timerRan = true;
+        parseOutput(*clientCodec_);
+        httpSession_->timeoutExpired();
+        eventBase_.terminateLoopSoon();
+      },
+      50);
+  eventBase_.loop();
+  ASSERT_TRUE(timerRan);
+  EXPECT_EQ(onTransactionSymmetricCounter, 2);
+  a->expectBody();
+  b->expectBody();
+  clientCodec_->generateBody(
+      requests_, 1, makeBuf(10), HTTPCodec::NoPadding, false);
+  clientCodec_->generateBody(
+      requests_, 3, makeBuf(10), HTTPCodec::NoPadding, false);
+  exchange();
+  for (auto* handler : {a.get(), b.get()}) {
+    handler->expectEOM();
+    handler->expectDetachTransaction();
+    clientCodec_->generateEOM(requests_, handler->txn_->getID());
+  }
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, RetainedStreamsSettingsReductionAndZero) {
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitDrainStarted()).Times(1);
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitForcedGoaway()).Times(1);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS,
+                                    std::numeric_limits<uint32_t>::max()}});
+  auto a = earlyResponse();
+  auto b = earlyResponse();
+  auto c = earlyResponse();
+  sendRequest("/a", 0, false);
+  sendRequest("/b", 0, false);
+  sendRequest("/c", 0, false);
+  EXPECT_CALL(peer_, onGoaway(_, _, _)).Times(0);
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 3);
+  Mock::VerifyAndClearExpectations(&peer_);
+  EXPECT_CALL(peer_, onAbort(_, ErrorCode::REFUSED_STREAM)).Times(0);
+  EXPECT_CALL(peer_, onGoaway(http2::kMaxStreamID, ErrorCode::NO_ERROR, _));
+  EXPECT_CALL(peer_, onGoaway(5, ErrorCode::NO_ERROR, _));
+  const auto bytesBefore = requests_.chainLength();
+  const auto ignored = sendRequest("/after-increase", 0, false);
+  ASSERT_GT(requests_.chainLength(), bytesBefore);
+  EXPECT_CALL(peer_, onHeadersComplete(ignored, _)).Times(0);
+  EXPECT_CALL(mockController_, getRequestHandler(_, _)).Times(0);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 0}});
+  runReady();
+  parseOutput(*clientCodec_);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 0}});
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 10}});
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 3);
+  for (auto* handler : {a.get(), b.get(), c.get()}) {
+    handler->expectDetachTransaction();
+    handler->txn_->sendAbort();
+  }
+  runReady();
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, RetainedStreamsZeroThenPositiveWithoutDrain) {
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitDrainStarted()).Times(0);
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitForcedGoaway()).Times(0);
+  EXPECT_CALL(peer_, onGoaway(_, _, _)).Times(0);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 0}});
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 1}});
+  auto handler = earlyResponse();
+  sendRequest("/a", 0, false);
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+  handler->expectEOM();
+  handler->expectDetachTransaction();
+  clientCodec_->generateEOM(requests_, 1);
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, PeerResetObjectsCountTowardsRetainedLimit) {
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitDrainStarted()).Times(1);
+  EXPECT_CALL(stats_, recordRetainedTransactionLimitForcedGoaway()).Times(1);
+  EXPECT_CALL(peer_, onGoaway(http2::kMaxStreamID, ErrorCode::NO_ERROR, _));
+  EXPECT_CALL(peer_, onGoaway(5, ErrorCode::NO_ERROR, _));
+  std::vector<std::unique_ptr<folly::IOBuf>> batches;
+  for (size_t i = 0; i < 4; ++i) {
+    const auto id = sendRequest("/reset", 0, false);
+    clientCodec_->generateRstStream(requests_, id, ErrorCode::CANCEL);
+    batches.push_back(requests_.move());
+    ASSERT_GT(batches.back()->computeChainDataLength(), 0);
+  }
+  std::vector<std::unique_ptr<StrictMock<MockHTTPHandler>>> handlers;
+  for (size_t i = 0; i < 3; ++i) {
+    auto handler = addSimpleStrictHandler();
+    handler->expectHeaders([raw = handler.get()](auto&&) {
+      raw->txn_->incrementPendingByteEvents();
+    });
+    handler->expectError();
+    requests_.append(std::move(batches[i]));
+    exchange();
+    EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+    EXPECT_EQ(onTransactionSymmetricCounter, i + 1);
+    EXPECT_TRUE(handler->txn_->isIngressComplete());
+    EXPECT_TRUE(handler->txn_->isEgressComplete());
+    handlers.push_back(std::move(handler));
+  }
+  EXPECT_CALL(mockController_, getRequestHandler(_, _)).Times(0);
+  requests_.append(std::move(batches.back()));
+  clientCodec_->generateRstStream(requests_, 1, ErrorCode::CANCEL);
+  exchange();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 3);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 1}});
+  for (auto& handler : handlers) {
+    handler->expectDetachTransaction();
+    handler->txn_->decrementPendingByteEvents();
+  }
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, SentResetReleasesCreditBeforeByteEventDetach) {
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  sendRequest("/a", 0, false);
+  exchange();
+  auto* txn = handler->txn_;
+  txn->incrementPendingByteEvents();
+  EXPECT_CALL(peer_, onAbort(1, ErrorCode::INTERNAL_ERROR));
+  txn->sendAbort();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+  auto next = earlyResponse();
+  sendRequest("/b", 0, false);
+  exchange();
+  EXPECT_EQ(onTransactionSymmetricCounter, 2);
+  handler->expectDetachTransaction();
+  txn->decrementPendingByteEvents();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  next->expectDetachTransaction();
+  next->txn_->sendAbort();
+  runReady();
+  cleanup();
+}
+
+TEST_F(HTTP2RetainedStreamTest, RetainedStreamsPairedClientPoolDrainsSafely) {
+  requests_.move();
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 2}});
+  httpSession_->sendSettings();
+  auto* clientTransport = new TestAsyncTransport(&eventBase_);
+  auto* client =
+      new HTTPUpstreamSession(transactionTimeouts_.get(),
+                              folly::AsyncTransport::UniquePtr(clientTransport),
+                              localAddr,
+                              peerAddr,
+                              makeClientCodec<HTTP2Codec>(2),
+                              mockTransportInfo,
+                              nullptr);
+  folly::DelayedDestruction::DestructorGuard clientGuard(client);
+  client->startNow();
+  auto forward = [](TestAsyncTransport* from, TestAsyncTransport* to) {
+    auto* writes = from->getWriteEvents();
+    const bool moved = !writes->empty();
+    while (!writes->empty()) {
+      auto event = writes->front();
+      folly::IOBufQueue bytes{folly::IOBufQueue::cacheChainLength()};
+      for (size_t i = 0; i < event->getCount(); ++i) {
+        const auto& vec = event->getIoVec()[i];
+        bytes.append(folly::IOBuf::copyBuffer(vec.iov_base, vec.iov_len));
+      }
+      to->addMovableReadEvent(bytes.move());
+      writes->pop_front();
+    }
+    to->startReadEvents();
+    return moved;
+  };
+  auto pump = [&] {
+    for (size_t i = 0; i < 100; ++i) {
+      runReady();
+      bool moved = forward(clientTransport, transport_);
+      moved |= forward(transport_, clientTransport);
+      if (!moved && eventBase_.getNumLoopCallbacks() == 0) {
+        return;
+      }
+    }
+    FAIL() << "Client/server exchange did not quiesce";
+  };
+  pump();
+  EXPECT_EQ(client->getMaxConcurrentOutgoingStreams(), 2);
+  SessionPool pool;
+  pool.putSession(client);
+  std::vector<std::unique_ptr<StrictMock<MockHTTPHandler>>> servers;
+  std::vector<std::unique_ptr<NiceMock<MockHTTPHandler>>> clients;
+  for (size_t i = 0; i < 4; ++i) {
+    servers.push_back(earlyResponse());
+    EXPECT_CALL(*servers.back(), _onGoaway(ErrorCode::NO_ERROR))
+        .Times(AnyNumber());
+    auto handler = std::make_unique<NiceMock<MockHTTPHandler>>();
+    handler->expectTransaction();
+    handler->expectHeaders();
+    handler->expectEOM();
+    EXPECT_CALL(*handler, _onError(_)).Times(0);
+    auto* txn = pool.getTransaction(handler.get());
+    ASSERT_NE(txn, nullptr);
+    auto request = getGetRequest();
+    request.setMethod(HTTPMethod::CONNECT);
+    request.setURL("example.com:443");
+    txn->sendHeaders(request);
+    pump();
+    EXPECT_FALSE(txn->isEgressEOMSeen());
+    EXPECT_TRUE(txn->isIngressComplete());
+    EXPECT_EQ(client->getNumOutgoingStreams(), 0);
+    EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+    clients.push_back(std::move(handler));
+  }
+  EXPECT_EQ(onTransactionSymmetricCounter, 4);
+  EXPECT_TRUE(client->isClosing());
+  NiceMock<MockHTTPHandler> unused;
+  EXPECT_EQ(pool.getTransaction(&unused), nullptr);
+  EXPECT_EQ(client->newTransaction(&unused), nullptr);
+
+  auto* replacementTransport = new TestAsyncTransport(&eventBase_);
+  auto* replacement = new HTTPUpstreamSession(
+      transactionTimeouts_.get(),
+      folly::AsyncTransport::UniquePtr(replacementTransport),
+      localAddr,
+      peerAddr,
+      makeClientCodec<HTTP2Codec>(2),
+      mockTransportInfo,
+      nullptr);
+  folly::DelayedDestruction::DestructorGuard replacementGuard(replacement);
+  replacement->startNow();
+  pool.putSession(replacement);
+  NiceMock<MockHTTPHandler> replacementHandler;
+  replacementHandler.expectTransaction();
+  replacementHandler.expectHeaders();
+  replacementHandler.expectEOM();
+  replacementHandler.expectDetachTransaction();
+  EXPECT_CALL(replacementHandler, _onError(_)).Times(0);
+  auto* next = pool.getTransaction(&replacementHandler);
+  ASSERT_NE(next, nullptr);
+  next->sendHeadersWithEOM(getGetRequest());
+  auto legacyServer = makeServerCodec<HTTP2Codec>(2);
+  folly::IOBufQueue response{folly::IOBufQueue::cacheChainLength()};
+  legacyServer->generateSettings(response);
+  HTTPMessage ok;
+  ok.setStatusCode(200);
+  legacyServer->generateHeader(response, next->getID(), ok, true);
+  replacementTransport->addMovableReadEvent(response.move());
+  replacementTransport->startReadEvents();
+  runReady();
+  EXPECT_EQ(replacement->getNumOutgoingStreams(), 0);
+  replacement->dropConnection();
+
+  // Existing half-closed tunnels remain writable after the pool stops reuse.
+  for (size_t i = 0; i < clients.size(); ++i) {
+    servers[i]->expectBody();
+    clients[i]->txn_->sendBody(makeBuf(10));
+  }
+  pump();
+  EXPECT_EQ(onTransactionSymmetricCounter, 4);
+  for (size_t i = 0; i < clients.size(); ++i) {
+    servers[i]->expectEOM();
+    servers[i]->expectDetachTransaction();
+    clients[i]->expectDetachTransaction();
+    clients[i]->txn_->sendEOM();
+  }
+  pump();
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  client->dropConnection();
   cleanup();
 }
 

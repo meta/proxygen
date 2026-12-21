@@ -374,6 +374,34 @@ class TimeoutableHTTPUpstreamTest : public HTTPUpstreamTest<C> {
 using HTTPUpstreamSessionTest = HTTPUpstreamTest<HTTP1xCodecPair>;
 using HTTP2UpstreamSessionTest = HTTPUpstreamTest<HTTP2CodecPair>;
 
+TEST_F(HTTP2UpstreamSessionTest, LegacyPeerEarlyResponseKeepsAdmissionCredit) {
+  auto serverCodec = makeServerCodec();
+  serverCodec->getEgressSettings()->setSetting(
+      SettingsId::MAX_CONCURRENT_STREAMS, 1);
+  folly::IOBufQueue response{folly::IOBufQueue::cacheChainLength()};
+  serverCodec->generateSettings(response);
+  readAndLoop(response.move().get());
+  auto a = openTransaction();
+  a->txn_->sendHeaders(getPostRequest(100));
+  EXPECT_EQ(httpSession_->getNumOutgoingStreams(), 1);
+  a->expectHeaders();
+  a->expectEOM();
+  HTTPMessage ok;
+  ok.setStatusCode(200);
+  serverCodec->generateHeader(response, a->txn_->getID(), ok, true);
+  readAndLoop(response.move().get());
+  EXPECT_FALSE(a->txn_->isEgressEOMSeen());
+  EXPECT_EQ(httpSession_->getNumOutgoingStreams(), 0);
+  EXPECT_TRUE(httpSession_->supportsMoreTransactions());
+  auto b = openTransaction();
+  EXPECT_NE(b->txn_, nullptr);
+  a->expectDetachTransaction();
+  b->expectDetachTransaction();
+  a->txn_->sendAbort();
+  b->txn_->sendAbort();
+  httpSession_->dropConnection();
+}
+
 TEST_F(HTTP2UpstreamSessionTest, IngressGoawayAbortUncreatedStreams) {
   // Tests whether the session aborts the streams which are not created
   // at the remote end.
