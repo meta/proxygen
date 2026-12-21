@@ -33,7 +33,7 @@ constexpr int GZIP_WINDOW_BITS = 31;
 constexpr int DEFLATE_WINDOW_BITS = 15;
 } // namespace
 
-class ZlibStreamDecompressor : public StreamDecompressor {
+class ZlibStreamDecompressor : public BoundedStreamDecompressor {
  public:
   explicit ZlibStreamDecompressor(
       CompressionType type,
@@ -51,6 +51,8 @@ class ZlibStreamDecompressor : public StreamDecompressor {
   void init(CompressionType type);
 
   std::unique_ptr<folly::IOBuf> decompress(const folly::IOBuf* in) override;
+
+  Result decompress(InputRange input, OutputRange output) override;
 
   int getStatus() {
     return status_;

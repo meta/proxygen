@@ -28,6 +28,7 @@ std::unique_ptr<HTTPCodec> DefaultHTTPCodecFactory::getCodec(
     case CodecProtocol::HTTP_2: {
       auto codec = std::make_unique<HTTP2Codec>(direction);
       codec->setStrictValidation(config.strictValidation);
+      codec->setRejectRepeatedSettings(config.h2.rejectRepeatedSettings);
       if (config.h2.headerIndexingStrategy) {
         codec->setHeaderIndexingStrategy(config.h2.headerIndexingStrategy);
       }

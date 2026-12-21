@@ -98,10 +98,12 @@ proxygen_add_library(proxygen_http_codec_http2_codec
     proxygen_http_priority_functions
     proxygen_utils_logging
     Folly::folly_base64
+    Folly::folly_container_f14_hash
     Folly::folly_conv
     Folly::folly_random
     Folly::folly_tracing_scoped_trace_section
     Folly::folly_try
+    fmt::fmt
   EXPORTED_DEPS
     proxygen_http_codec_codec_common
     proxygen_http_codec_compress_hpack
@@ -189,6 +191,7 @@ proxygen_add_library(proxygen_http_codec_hq_codec
     mvfst::mvfst_codec_types
     mvfst::mvfst_folly_utils
     Folly::folly_function
+    Folly::folly_io_async_delayed_destruction
     Folly::folly_io_iobuf
     Folly::folly_lang_assume
     Folly::folly_optional

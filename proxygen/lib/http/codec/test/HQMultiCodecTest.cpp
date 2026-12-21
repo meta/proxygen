@@ -14,6 +14,180 @@ using namespace proxygen;
 using namespace proxygen::hq;
 using namespace testing;
 
+class HQMultiCodecRemovalTest : public TestWithParam<TransportDirection> {
+ protected:
+  void SetUp() override {
+    streamCodec_ = &static_cast<HQStreamCodec&>(codec_.addCodec(0));
+    codec_.setCallback(&callbacks_);
+  }
+
+  void generateHeaders() {
+    peer_.addCodec(0);
+    peer_.generateHeader(writeBuf_,
+                         0,
+                         GetParam() == TransportDirection::DOWNSTREAM
+                             ? getGetRequest()
+                             : getResponse(200));
+  }
+
+  void generateBlockedHeaders() {
+    peer_.getQPACKCodec().setEncoderHeaderTableSize(4096);
+    peer_.setQPACKEncoderMaxDataFn([] { return 1000; });
+    peer_.addCodec(0);
+    codec_.getQPACKCodec().setDecoderHeaderTableMaxSize(4096);
+    auto msg = GetParam() == TransportDirection::DOWNSTREAM ? getGetRequest()
+                                                            : getResponse(200);
+    msg.getHeaders().add("x-dynamic", "value");
+    peer_.generateHeader(writeBuf_, 0, msg);
+  }
+
+  void parse() {
+    ASSERT_TRUE(codec_.setCurrentStream(0));
+    auto buf = writeBuf_.move();
+    codec_.onIngress(*buf);
+  }
+
+  void expectRemovalOnError(HTTPCodec::StreamID errorStream) {
+    EXPECT_CALL(callbacks_, onError(errorStream, _, _))
+        .WillOnce(Invoke([this](auto, auto, bool) {
+          codec_.removeCodec(0);
+          EXPECT_FALSE(codec_.setCurrentStream(0));
+        }));
+  }
+
+  HQMultiCodec codec_{GetParam()};
+  HQMultiCodec peer_{GetParam() == TransportDirection::DOWNSTREAM
+                         ? TransportDirection::UPSTREAM
+                         : TransportDirection::DOWNSTREAM};
+  NiceMock<MockHTTPCodecCallback> callbacks_;
+  HQStreamCodec* streamCodec_{nullptr};
+  folly::IOBufQueue writeBuf_{folly::IOBufQueue::cacheChainLength()};
+};
+
+TEST_P(HQMultiCodecRemovalTest, OversizedHeaders) {
+  generateHeaders();
+  parse();
+  expectRemovalOnError(0);
+  // HEADERS declaring 131073 bytes, without a payload.
+  std::array<uint8_t, 5> oversized{0x01, 0x80, 0x02, 0x00, 0x01};
+  writeBuf_.append(
+      folly::IOBuf::copyBuffer(oversized.data(), oversized.size()));
+  parse();
+}
+
+TEST_P(HQMultiCodecRemovalTest, ExtraTrailers) {
+  generateHeaders();
+  peer_.generateTrailers(writeBuf_, 0, HTTPHeaders());
+  parse();
+  expectRemovalOnError(0);
+  peer_.generateTrailers(writeBuf_, 0, HTTPHeaders());
+  parse();
+}
+
+TEST_P(HQMultiCodecRemovalTest, InvalidQPACK) {
+  expectRemovalOnError(kSessionStreamId);
+  std::array<uint8_t, 3> invalid{0x01, 0x01, 0x00};
+  writeBuf_.append(folly::IOBuf::copyBuffer(invalid.data(), invalid.size()));
+  parse();
+}
+
+TEST_P(HQMultiCodecRemovalTest, HeadersComplete) {
+  streamCodec_->setResumeHook([] { ADD_FAILURE() << "Removed codec resumed"; });
+  EXPECT_CALL(callbacks_, onHeadersComplete(0, _))
+      .WillOnce(Invoke([this](auto, auto) { codec_.removeCodec(0); }));
+  EXPECT_CALL(callbacks_, onBody(_, _, _)).Times(0);
+  generateHeaders();
+  peer_.generateBody(writeBuf_, 0, makeBuf(10), folly::none, false);
+  parse();
+  EXPECT_FALSE(codec_.setCurrentStream(0));
+}
+
+TEST_P(HQMultiCodecRemovalTest, MessageBegin) {
+  EXPECT_CALL(callbacks_, onMessageBegin(0, _))
+      .WillOnce(Invoke([this](auto, auto) { codec_.removeCodec(0); }));
+  EXPECT_CALL(callbacks_, onHeadersComplete(_, _)).Times(0);
+  generateHeaders();
+  parse();
+  EXPECT_FALSE(codec_.setCurrentStream(0));
+}
+
+TEST_P(HQMultiCodecRemovalTest, Body) {
+  generateHeaders();
+  parse();
+  EXPECT_CALL(callbacks_, onBody(0, _, _))
+      .WillOnce(Invoke([this](auto, auto, auto) { codec_.removeCodec(0); }));
+  peer_.generateBody(writeBuf_, 0, makeBuf(10), folly::none, false);
+  peer_.generateBody(writeBuf_, 0, makeBuf(10), folly::none, false);
+  parse();
+  EXPECT_FALSE(codec_.setCurrentStream(0));
+}
+
+TEST_P(HQMultiCodecRemovalTest, DelayedQPACKHeadersComplete) {
+  generateBlockedHeaders();
+  EXPECT_CALL(callbacks_, onHeadersComplete(_, _)).Times(0);
+  parse();
+  ASSERT_GT(peer_.getQPACKEncoderWriteBuf().chainLength(), 0);
+  Mock::VerifyAndClearExpectations(&callbacks_);
+  streamCodec_->setResumeHook([] { ADD_FAILURE() << "Removed codec resumed"; });
+  EXPECT_CALL(callbacks_, onHeadersComplete(0, _))
+      .WillOnce(Invoke([this](auto, auto) { codec_.removeCodec(0); }));
+  EXPECT_EQ(codec_.getQPACKCodec().decodeEncoderStream(
+                peer_.getQPACKEncoderWriteBuf().move()),
+            HPACK::DecodeError::NONE);
+  EXPECT_FALSE(codec_.setCurrentStream(0));
+}
+
+TEST_P(HQMultiCodecRemovalTest, DeferredEOF) {
+  generateBlockedHeaders();
+  EXPECT_CALL(callbacks_, onHeadersComplete(_, _)).Times(0);
+  EXPECT_CALL(callbacks_, onMessageComplete(_, _)).Times(0);
+  parse();
+  ASSERT_TRUE(codec_.setCurrentStream(0));
+  codec_.onIngressEOF();
+  ASSERT_GT(peer_.getQPACKEncoderWriteBuf().chainLength(), 0);
+  Mock::VerifyAndClearExpectations(&callbacks_);
+  EXPECT_CALL(callbacks_, onHeadersComplete(0, _))
+      .WillOnce(Invoke([this](auto, auto) { codec_.removeCodec(0); }));
+  EXPECT_CALL(callbacks_, onMessageComplete(_, _)).Times(0);
+  EXPECT_EQ(codec_.getQPACKCodec().decodeEncoderStream(
+                peer_.getQPACKEncoderWriteBuf().move()),
+            HPACK::DecodeError::NONE);
+  EXPECT_FALSE(codec_.setCurrentStream(0));
+}
+
+TEST_P(HQMultiCodecRemovalTest, IngressEOF) {
+  generateHeaders();
+  parse();
+  EXPECT_CALL(callbacks_, onMessageComplete(0, _))
+      .WillOnce(Invoke([this](auto, auto) { codec_.removeCodec(0); }));
+  ASSERT_TRUE(codec_.setCurrentStream(0));
+  codec_.onIngressEOF();
+  EXPECT_FALSE(codec_.setCurrentStream(0));
+}
+
+INSTANTIATE_TEST_SUITE_P(Directions,
+                         HQMultiCodecRemovalTest,
+                         Values(TransportDirection::UPSTREAM,
+                                TransportDirection::DOWNSTREAM));
+
+TEST(HQMultiCodecPushRemovalTest, PushPromiseBegin) {
+  HQMultiCodec codec{TransportDirection::UPSTREAM};
+  HQMultiCodec peer{TransportDirection::DOWNSTREAM};
+  NiceMock<MockHTTPCodecCallback> callbacks;
+  folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
+  codec.addCodec(0);
+  codec.setCallback(&callbacks);
+  peer.addCodec(0);
+  EXPECT_CALL(callbacks, onPushMessageBegin(_, 0, _))
+      .WillOnce(Invoke([&](auto, auto, auto) { codec.removeCodec(0); }));
+  EXPECT_CALL(callbacks, onHeadersComplete(_, _)).Times(0);
+  peer.generatePushPromise(
+      writeBuf, 0, getGetRequest(), peer.nextPushID(), false, nullptr);
+  ASSERT_TRUE(codec.setCurrentStream(0));
+  codec.onIngress(*writeBuf.move());
+  EXPECT_FALSE(codec.setCurrentStream(0));
+}
+
 class HQMultiCodecTest : public Test {
  public:
   void SetUp() override {

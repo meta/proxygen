@@ -8,6 +8,8 @@
 
 #include <proxygen/lib/http/codec/HTTP2Codec.h>
 
+#include <algorithm>
+#include <fmt/core.h>
 #include <folly/base64.h>
 #include <proxygen/lib/http/HTTPPriorityFunctions.h>
 #include <proxygen/lib/http/codec/CodecUtil.h>
@@ -17,6 +19,7 @@
 #include <folly/Conv.h>
 #include <folly/Random.h>
 #include <folly/Try.h>
+#include <folly/container/F14Map.h>
 #include <folly/io/Cursor.h>
 #include <folly/tracing/ScopedTraceSection.h>
 
@@ -27,6 +30,7 @@ using std::string;
 
 namespace {
 const size_t kDefaultGrowth = 4000;
+constexpr size_t kMaxSettingsPerId = 4;
 } // namespace
 
 #define RETURN_IF_ERROR_WITH_CTX(errExpr, context)                \
@@ -652,13 +656,15 @@ void HTTP2Codec::deliverDeferredParseError(
 
 folly::Optional<ErrorCode> HTTP2Codec::parseHeadersCheckConcurrentStreams() {
   if (!isInitiatedStream(curHeader_.stream) &&
-      (curHeader_.type == http2::FrameType::HEADERS)) {
+      (curHeader_.flags & http2::END_HEADERS) && parsingHeaders() &&
+      !parsingTrailers()) {
 
     // callback checks total number of streams is smaller than settings max
     if (callback_ &&
         callback_->numIncomingStreams() >=
             egressSettings_.getSetting(SettingsId::MAX_CONCURRENT_STREAMS,
                                        std::numeric_limits<int32_t>::max())) {
+      pendingEndStreamHandling_ = false;
       streamError(folly::to<string>("Exceeded max_concurrent_streams"),
                   ErrorCode::REFUSED_STREAM,
                   true);
@@ -767,8 +773,10 @@ void HTTP2Codec::handleSettingsAck() {
 
 ErrorCode HTTP2Codec::handleSettings(const std::deque<SettingPair>& settings) {
   SettingsList settingsList;
+  folly::F14FastMap<SettingsId, size_t> settingCounts;
   for (auto& setting : settings) {
     switch (setting.first) {
+      case SettingsId::HEADER_TABLE_SIZE:
       case SettingsId::MAX_HEADER_LIST_SIZE:
       case SettingsId::MAX_CONCURRENT_STREAMS:
       // wt settings
@@ -780,15 +788,6 @@ ErrorCode HTTP2Codec::handleSettings(const std::deque<SettingPair>& settings) {
       case SettingsId::WT_INITIAL_MAX_STREAMS_UNI:
       case SettingsId::WT_INITIAL_MAX_STREAMS_BIDI:
         break;
-      case SettingsId::HEADER_TABLE_SIZE: {
-        uint32_t tableSize = setting.second;
-        if (setting.second > http2::kMaxHeaderTableSize) {
-          VLOG(2) << "Limiting table size from " << tableSize << " to "
-                  << http2::kMaxHeaderTableSize;
-          tableSize = http2::kMaxHeaderTableSize;
-        }
-        headerCodec_.setEncoderHeaderTableSize(tableSize);
-      } break;
       case SettingsId::ENABLE_PUSH:
         if ((setting.second != 0 && setting.second != 1) ||
             (setting.second == 1 && isUpstream(transportDirection_))) {
@@ -818,7 +817,6 @@ ErrorCode HTTP2Codec::handleSettings(const std::deque<SettingPair>& settings) {
                   "value=", setting.second, " stream=", curHeader_.stream));
           return ErrorCode::PROTOCOL_ERROR;
         }
-        ingressSettings_.setSetting(SettingsId::MAX_FRAME_SIZE, setting.second);
         break;
       case SettingsId::ENABLE_CONNECT_PROTOCOL:
         if (setting.second > 1) {
@@ -837,6 +835,23 @@ ErrorCode HTTP2Codec::handleSettings(const std::deque<SettingPair>& settings) {
         // These are not handled, fall through to default
       default:
         continue; // ignore unknown setting
+    }
+    if (rejectRepeatedSettings_ &&
+        ++settingCounts[setting.first] > kMaxSettingsPerId) {
+      setParseErrorContext("settings-too-many-repeats",
+                           fmt::format("setting={} limit={}",
+                                       static_cast<uint64_t>(setting.first),
+                                       kMaxSettingsPerId));
+      return ErrorCode::ENHANCE_YOUR_CALM;
+    }
+    if (setting.first == SettingsId::HEADER_TABLE_SIZE) {
+      uint32_t tableSize = setting.second;
+      if (tableSize > http2::kMaxHeaderTableSize) {
+        VLOG(2) << "Limiting table size from " << tableSize << " to "
+                << http2::kMaxHeaderTableSize;
+        tableSize = http2::kMaxHeaderTableSize;
+      }
+      headerCodec_.setEncoderHeaderTableSize(tableSize);
     }
     ingressSettings_.setSetting(setting.first, setting.second);
     settingsList.push_back(*ingressSettings_.getSetting(setting.first));

@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <folly/Random.h>
 #include <folly/ScopeGuard.h>
 #include <folly/compression/Compression.h>
@@ -18,6 +19,7 @@
 #include <proxygen/lib/utils/ZstdStreamCompressor.h>
 #include <proxygen/lib/utils/ZstdStreamDecompressor.h>
 #include <string>
+#include <vector>
 
 using namespace folly;
 using namespace proxygen;
@@ -427,4 +429,214 @@ TEST_F(ZstdTests, MaxIngressBytes_CorruptInputStillFails) {
 
   EXPECT_TRUE(zd->hasError());
   EXPECT_EQ(decompressed, nullptr);
+}
+
+namespace {
+
+using BoundedDecoder = proxygen::decompression::BoundedStreamDecompressor;
+using DecodeStatus = BoundedDecoder::Status;
+
+struct BoundedDecodeResult {
+  std::string output;
+  size_t inputConsumed{0};
+  DecodeStatus status{DecodeStatus::NEEDS_INPUT};
+};
+
+void decodeBounded(BoundedDecoder& decoder,
+                   const std::string& compressed,
+                   size_t inputSize,
+                   size_t outputSize,
+                   BoundedDecodeResult& decoded) {
+  size_t inputEnd = 0;
+  for (size_t calls = 0; calls < 100000; ++calls) {
+    if (decoded.inputConsumed == inputEnd &&
+        decoded.status != DecodeStatus::NEEDS_OUTPUT) {
+      inputEnd = std::min(compressed.size(), inputEnd + inputSize);
+    }
+    auto input = compressed.substr(decoded.inputConsumed,
+                                   inputEnd - decoded.inputConsumed);
+    std::vector<uint8_t> output(outputSize + 2, 0xa5);
+    const auto result = decoder.decompress(
+        {.data = reinterpret_cast<const uint8_t*>(input.data()),
+         .size = input.size()},
+        {.data = output.data() + 1, .size = outputSize});
+    ASSERT_LE(result.inputConsumed, input.size());
+    ASSERT_LE(result.outputProduced, outputSize);
+    EXPECT_EQ(output.front(), 0xa5);
+    EXPECT_EQ(output.back(), 0xa5);
+    for (auto& byte : input) {
+      byte = '\x5a';
+    }
+    decoded.inputConsumed += result.inputConsumed;
+    decoded.status = result.status;
+    if (result.status == DecodeStatus::ERROR) {
+      EXPECT_EQ(result.outputProduced, 0);
+      EXPECT_TRUE(decoder.hasError());
+      return;
+    }
+    decoded.output.append(reinterpret_cast<const char*>(output.data() + 1),
+                          result.outputProduced);
+    if (result.status == DecodeStatus::PROGRESS) {
+      ASSERT_TRUE(result.inputConsumed > 0 || result.outputProduced > 0);
+    }
+    if (decoded.inputConsumed == compressed.size() &&
+        (result.status == DecodeStatus::FINISHED ||
+         result.status == DecodeStatus::NEEDS_INPUT)) {
+      return;
+    }
+  }
+  FAIL() << "Bounded decompression did not finish";
+}
+
+void expectFinishedWithoutInput(BoundedDecoder& decoder) {
+  uint8_t output = 0xa5;
+  const auto result = decoder.decompress({}, {.data = &output, .size = 1});
+  EXPECT_EQ(result.status, DecodeStatus::FINISHED);
+  EXPECT_EQ(result.inputConsumed, 0);
+  EXPECT_EQ(result.outputProduced, 0);
+  EXPECT_EQ(output, 0xa5);
+}
+
+} // namespace
+
+TEST_F(ZstdTests, BoundedStreamingRespectsBuffers) {
+  auto original = makeCompressibleBuf(16384);
+  const auto compressed = compress(original)->to<std::string>();
+  for (size_t outputSize : {1, 128, 129}) {
+    for (size_t inputSize : {size_t{1}, compressed.size()}) {
+      SCOPED_TRACE(testing::Message()
+                   << "input=" << inputSize << " output=" << outputSize);
+      proxygen::decompression::ZstdStreamDecompressor decoder(false,
+                                                              std::nullopt);
+      BoundedDecodeResult result;
+      ASSERT_NO_FATAL_FAILURE(
+          decodeBounded(decoder, compressed, inputSize, outputSize, result));
+      EXPECT_EQ(result.status, DecodeStatus::FINISHED);
+      EXPECT_EQ(result.output, original->to<std::string>());
+      EXPECT_EQ(result.inputConsumed, compressed.size());
+      EXPECT_FALSE(decoder.hasError());
+      expectFinishedWithoutInput(decoder);
+    }
+  }
+}
+
+TEST_F(ZstdTests, BoundedEmptyInputProbePreservesContinuation) {
+  auto original = makeCompressibleBuf(16384);
+  const auto compressed = compress(original)->to<std::string>();
+  proxygen::decompression::ZstdStreamDecompressor decoder(false, std::nullopt);
+  std::array<uint8_t, 3> output{0xa5, 0xa5, 0xa5};
+  const auto first = decoder.decompress(
+      {.data = reinterpret_cast<const uint8_t*>(compressed.data()),
+       .size = compressed.size()},
+      {.data = output.data() + 1, .size = 1});
+  ASSERT_EQ(first.status, DecodeStatus::NEEDS_OUTPUT);
+  ASSERT_LE(first.inputConsumed, compressed.size());
+  ASSERT_EQ(first.outputProduced, 1);
+  EXPECT_EQ(output[0], 0xa5);
+  EXPECT_EQ(output[2], 0xa5);
+  BoundedDecodeResult result;
+  result.output.push_back(static_cast<char>(output[1]));
+  const auto remaining = compressed.substr(first.inputConsumed);
+
+  const auto probe =
+      decoder.decompress({}, {.data = output.data() + 1, .size = 1});
+  ASSERT_NE(probe.status, DecodeStatus::ERROR);
+  EXPECT_EQ(probe.inputConsumed, 0);
+  ASSERT_LE(probe.outputProduced, 1);
+  EXPECT_EQ(output[0], 0xa5);
+  EXPECT_EQ(output[2], 0xa5);
+  result.output.append(reinterpret_cast<const char*>(output.data() + 1),
+                       probe.outputProduced);
+  ASSERT_NO_FATAL_FAILURE(
+      decodeBounded(decoder, remaining, remaining.size(), 129, result));
+  EXPECT_EQ(result.status, DecodeStatus::FINISHED);
+  EXPECT_EQ(result.inputConsumed, remaining.size());
+  EXPECT_EQ(result.output, original->to<std::string>());
+  expectFinishedWithoutInput(decoder);
+}
+
+TEST_F(ZstdTests, BoundedZeroOutputDoesNotConsumeInput) {
+  auto original = makeCompressibleBuf(129);
+  const auto compressed = compress(original)->to<std::string>();
+  proxygen::decompression::ZstdStreamDecompressor decoder;
+  const auto blocked = decoder.decompress(
+      {.data = reinterpret_cast<const uint8_t*>(compressed.data()),
+       .size = compressed.size()},
+      {});
+  EXPECT_EQ(blocked.status, DecodeStatus::NEEDS_OUTPUT);
+  EXPECT_EQ(blocked.inputConsumed, 0);
+  EXPECT_EQ(blocked.outputProduced, 0);
+  BoundedDecodeResult result;
+  ASSERT_NO_FATAL_FAILURE(
+      decodeBounded(decoder, compressed, compressed.size(), 129, result));
+  EXPECT_EQ(result.status, DecodeStatus::FINISHED);
+  EXPECT_EQ(result.output, original->to<std::string>());
+  expectFinishedWithoutInput(decoder);
+}
+
+TEST_F(ZstdTests, BoundedAbsoluteLimitAcrossCalls) {
+  auto original = makeCompressibleBuf(4096);
+  const auto compressed = compress(original)->to<std::string>();
+  for (uint64_t limit : {0, 4095, 4096}) {
+    SCOPED_TRACE(limit);
+    auto decoder = makeDecompressorWithMaxIngressBytes(false, limit);
+    BoundedDecodeResult result;
+    ASSERT_NO_FATAL_FAILURE(
+        decodeBounded(*decoder, compressed, 1, 129, result));
+    EXPECT_EQ(result.status,
+              limit == 4096 ? DecodeStatus::FINISHED : DecodeStatus::ERROR);
+    EXPECT_LE(result.output.size(), limit);
+    EXPECT_EQ(result.output,
+              original->to<std::string>().substr(0, result.output.size()));
+    if (limit == 4096) {
+      EXPECT_EQ(result.output.size(), 4096);
+      expectFinishedWithoutInput(*decoder);
+    }
+  }
+}
+
+TEST_F(ZstdTests, BoundedZeroLimitAcceptsEmptyStream) {
+  auto original = makeCompressibleBuf(0);
+  const auto compressed = compress(original)->to<std::string>();
+  auto decoder = makeDecompressorWithMaxIngressBytes(false, 0);
+  BoundedDecodeResult result;
+  ASSERT_NO_FATAL_FAILURE(decodeBounded(*decoder, compressed, 1, 1, result));
+  EXPECT_EQ(result.status, DecodeStatus::FINISHED);
+  EXPECT_TRUE(result.output.empty());
+  EXPECT_FALSE(decoder->hasError());
+}
+
+TEST_F(ZstdTests, BoundedRatioErrorDiscardsFailingOutput) {
+  auto original = makeCompressibleBuf(16384);
+  const auto compressed = compress(original)->to<std::string>();
+  proxygen::decompression::ZstdStreamDecompressor decoder(false, 10);
+  BoundedDecodeResult result;
+  ASSERT_NO_FATAL_FAILURE(decodeBounded(decoder, compressed, 3, 128, result));
+  EXPECT_EQ(result.status, DecodeStatus::ERROR);
+  EXPECT_LT(result.output.size(), 16384);
+  uint8_t output = 0xa5;
+  const auto retry = decoder.decompress({}, {.data = &output, .size = 1});
+  EXPECT_EQ(retry.status, DecodeStatus::ERROR);
+  EXPECT_EQ(retry.outputProduced, 0);
+  EXPECT_EQ(output, 0xa5);
+}
+
+TEST_F(ZstdTests, BoundedConcatenatedFrames) {
+  const std::string first(4096, 'a');
+  const std::string last(4096, 'b');
+  const auto compressed =
+      compress(IOBuf::copyBuffer(first))->to<std::string>() +
+      compress(IOBuf::create(0))->to<std::string>() +
+      compress(IOBuf::copyBuffer(last))->to<std::string>();
+  for (size_t inputSize : {size_t{1}, compressed.size()}) {
+    proxygen::decompression::ZstdStreamDecompressor decoder(false,
+                                                            std::nullopt);
+    BoundedDecodeResult result;
+    ASSERT_NO_FATAL_FAILURE(
+        decodeBounded(decoder, compressed, inputSize, 129, result));
+    EXPECT_EQ(result.status, DecodeStatus::FINISHED);
+    EXPECT_EQ(result.output, first + last);
+    EXPECT_EQ(result.inputConsumed, compressed.size());
+    expectFinishedWithoutInput(decoder);
+  }
 }

@@ -30,7 +30,7 @@ namespace proxygen::decompression {
 
 constexpr uint64_t kDefaultMaxZstdDecompressionRatio = 1000;
 
-class ZstdStreamDecompressor : public StreamDecompressor {
+class ZstdStreamDecompressor : public BoundedStreamDecompressor {
  public:
   explicit ZstdStreamDecompressor(
       bool reuseOutBuf = false,
@@ -40,6 +40,8 @@ class ZstdStreamDecompressor : public StreamDecompressor {
 
   // May return nullptr on error / no output.
   std::unique_ptr<folly::IOBuf> decompress(const folly::IOBuf* in) override;
+
+  Result decompress(InputRange input, OutputRange output) override;
 
   bool hasError() override {
     return status_ == ZstdStatusType::ERROR;

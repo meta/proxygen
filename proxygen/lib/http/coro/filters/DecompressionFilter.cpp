@@ -7,6 +7,7 @@
  */
 
 #include "proxygen/lib/http/coro/filters/DecompressionFilter.h"
+#include <folly/io/Cursor.h>
 #include <proxygen/lib/utils/ZstdStreamDecompressor.h>
 
 namespace {
@@ -117,41 +118,134 @@ void DecompressionIngressFilter::initializeWithHTTPMessage(HTTPMessage& msg) {
 
 folly::coro::Task<HTTPBodyEvent> DecompressionIngressFilter::readBodyEvent(
     uint32_t max) {
-  auto bodyEvent =
-      co_await co_awaitTry(readBodyEventImpl(max, /*deleteOnDone=*/false));
-  auto guard = folly::makeGuard(lifetime(bodyEvent));
-  if (!decompressor_ || bodyEvent.hasException()) {
-    // if unsupported compression or error, return as is
-    co_yield folly::coro::co_result(std::move(bodyEvent));
-  }
-
-  if (auto* body = asBodyEv(*bodyEvent)) {
-    folly::IOBuf empty{};
-    auto compressed = body->move();
-    auto decompressed =
-        decompressor_->decompress(compressed ? compressed.get() : &empty);
-    if (!decompressed || decompressor_->hasError()) {
-      if (statsCallback_) {
-        statsCallback_->onDecompressionError();
-      }
-      co_yield co_error(DecompressionFailedError);
+  using Status = decompression::BoundedStreamDecompressor::Status;
+  constexpr uint32_t kDecodeQuantum = 64 * 1024;
+  const auto capacity = std::min(max, kDecodeQuantum);
+  bool terminal = true;
+  auto guard = folly::makeGuard([this, &terminal] {
+    if (terminal) {
+      stopReading();
     }
-    body->append(std::move(decompressed));
-  }
-
-  /**
-   * At this point: if eom flag is true, we've attempted to decompress all the
-   * body events consumed. If decompressor has not finished then yield a
-   * decompression failed error.
-   */
-  if (bodyEvent->eom && !decompressor_->finished()) {
+  });
+  auto error = [this] {
     if (statsCallback_) {
       statsCallback_->onDecompressionError();
     }
-    co_yield co_error(DecompressionFailedError);
-  }
+    return DecompressionFailedError;
+  };
 
-  co_yield folly::coro::co_result(std::move(bodyEvent));
+  while (true) {
+    const bool needsInput =
+        !compressedInput_ && decompressorStatus_ != Status::NEEDS_OUTPUT;
+    if (decompressor_ && needsInput && upstreamEOM_) {
+      if (decompressorStatus_ != Status::FINISHED) {
+        co_yield co_error(error());
+      }
+      HTTPBodyEvent event{nullptr, true};
+      event.byteEventRegistrations = std::move(pendingRegistrations_);
+      co_return event;
+    }
+    if (decompressor_ && max == 0) {
+      terminal = false;
+      co_return HTTPBodyEvent{};
+    }
+    if (!decompressor_ || needsInput) {
+      captureStreamID();
+      auto bodyEvent = co_await co_awaitTry(readBodyEventImpl(
+          decompressor_ ? capacity : max, /*deleteOnDone=*/false));
+      if (bodyEvent.hasException()) {
+        co_yield folly::coro::co_result(std::move(bodyEvent));
+      }
+      if (!decompressor_) {
+        terminal = bodyEvent->eom;
+        co_yield folly::coro::co_result(std::move(bodyEvent));
+      }
+      auto* body = asBodyEv(*bodyEvent);
+      if (!body) {
+        if (bodyEvent->eom && !decompressor_->finished()) {
+          co_yield co_error(error());
+        }
+        terminal = bodyEvent->eom;
+        co_yield folly::coro::co_result(std::move(bodyEvent));
+      }
+      if (body->chainLength() > capacity) {
+        co_yield co_error(error());
+      }
+      upstreamEOM_ = bodyEvent->eom;
+      pendingRegistrations_ = std::move(bodyEvent->byteEventRegistrations);
+      if (auto compressed = body->move();
+          compressed && compressed->computeChainDataLength() > 0) {
+        // Own only this read's bytes, not a slice of a larger backing buffer.
+        const auto length = compressed->computeChainDataLength();
+        compressedInput_ = folly::IOBuf::create(length);
+        folly::io::Cursor(compressed.get())
+            .pull(compressedInput_->writableData(), length);
+        compressedInput_->append(length);
+      }
+    }
+
+    auto output = folly::IOBuf::create(capacity);
+    decompression::BoundedStreamDecompressor::InputRange input;
+    if (compressedInput_) {
+      input = {.data = compressedInput_->data(),
+               .size = compressedInput_->length()};
+    }
+    const auto result = decompressor_->decompress(
+        input, {.data = output->writableData(), .size = capacity});
+    XCHECK_LE(result.inputConsumed, input.size);
+    XCHECK_LE(result.outputProduced, size_t{capacity});
+    if (compressedInput_) {
+      compressedInput_->trimStart(result.inputConsumed);
+      if (compressedInput_->empty()) {
+        compressedInput_.reset();
+      }
+    }
+    decompressorStatus_ = result.status;
+    const bool drained =
+        !compressedInput_ && result.status != Status::NEEDS_OUTPUT;
+    if (result.status == Status::ERROR ||
+        (upstreamEOM_ && drained && result.status != Status::FINISHED)) {
+      co_yield co_error(error());
+    }
+    if (result.outputProduced > 0 || (upstreamEOM_ && drained)) {
+      output->append(result.outputProduced);
+      if (output->empty()) {
+        output.reset();
+      } else if (output->length() < output->capacity() / 2) {
+        output = folly::IOBuf::copyBuffer(output->data(), output->length());
+      }
+      HTTPBodyEvent event{std::move(output), upstreamEOM_ && drained};
+      if (drained) {
+        event.byteEventRegistrations = std::move(pendingRegistrations_);
+        pendingRegistrations_.clear();
+      }
+      terminal = event.eom;
+      co_return event;
+    }
+    if (drained && !pendingRegistrations_.empty()) {
+      HTTPBodyEvent event{HTTPBodyEvent::Padding{}, 0};
+      event.byteEventRegistrations = std::move(pendingRegistrations_);
+      pendingRegistrations_.clear();
+      terminal = false;
+      co_return event;
+    }
+    if (result.status == Status::NEEDS_OUTPUT ||
+        (result.status == Status::PROGRESS && result.inputConsumed == 0)) {
+      co_yield co_error(error());
+    }
+  }
+}
+
+void DecompressionIngressFilter::stopReading(
+    folly::Optional<const HTTPErrorCode> error) noexcept {
+  compressedInput_.reset();
+  pendingRegistrations_.clear();
+  decompressor_.reset();
+  if (readable()) {
+    HTTPSourceFilter::stopReading(error);
+  } else if (heapAllocated_) {
+    delete this;
+  }
 }
 
 }; // namespace proxygen::coro

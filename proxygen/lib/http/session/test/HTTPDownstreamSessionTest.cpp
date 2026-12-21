@@ -33,6 +33,10 @@
 #include <proxygen/lib/http/session/test/MockHTTPTransactionObserver.h>
 #include <proxygen/lib/http/session/test/MockSessionObserver.h>
 #include <proxygen/lib/http/session/test/TestUtils.h>
+#ifdef PROXYGEN_ENABLE_CODEC_STATS_TESTS
+#include <proxygen/lib/http/stats/HTTPCodecStats.h>
+#include <proxygen/lib/http/stats/HTTPCodecStatsFilter.h>
+#endif
 #include <proxygen/lib/http/webtransport/test/Mocks.h>
 #include <proxygen/lib/test/TestAsyncTransport.h>
 #include <wangle/acceptor/ConnectionManager.h>
@@ -2825,6 +2829,45 @@ TEST_F(HTTP2DownstreamSessionTest, H2MaxConcurrentStreams) {
   flushRequestsAndLoop();
 }
 
+TEST_F(HTTP2DownstreamSessionTest, SameReadContinuationRespectsStreamLimit) {
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 1}});
+  const auto accepted = sendRequest("/accepted");
+  auto handler = addSimpleStrictHandler();
+  handler->expectHeaders();
+  handler->expectEOM();
+
+  const auto refused = clientCodec_->createStream();
+  EXPECT_CALL(
+      callbacks_,
+      onGenerateFrameHeader(refused, uint8_t(http2::FrameType::HEADERS), _, _));
+  EXPECT_CALL(callbacks_,
+              onGenerateFrameHeader(
+                  refused, uint8_t(http2::FrameType::CONTINUATION), _, _));
+  clientCodec_->generateHeader(
+      requests_, refused, getBigGetRequest("/refused"), true);
+  auto ingress = requests_.move();
+  ingress->coalesce();
+  EXPECT_CALL(infoCb_, onRead(_, ingress->length(), HTTPCodec::NoStream));
+  transport_->addMovableReadEvent(std::move(ingress), milliseconds(0));
+  transport_->startReadEvents();
+  do {
+    eventBase_.loopOnce(EVLOOP_NONBLOCK);
+  } while (eventBase_.getNumLoopCallbacks() > 0);
+
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+  ASSERT_NE(handler->txn_, nullptr);
+  EXPECT_EQ(handler->txn_->getID(), accepted);
+  EXPECT_CALL(callbacks_, onAbort(refused, ErrorCode::REFUSED_STREAM));
+  parseOutput(*clientCodec_);
+
+  handler->expectDetachTransaction();
+  handler->sendReplyWithBody(200, 100);
+  eventBase_.loop();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  cleanup();
+}
+
 TEST_F(HTTP2DownstreamSessionTest, SlowDrainWithoutFIN) {
   auto connMan =
       wangle::ConnectionManager::makeUnique(&eventBase_, milliseconds(500));
@@ -3671,6 +3714,34 @@ TEST_F(HTTP2DownstreamSessionTest, TestSetEgressSettings) {
   gracefulShutdown();
 }
 
+#ifdef PROXYGEN_ENABLE_CODEC_STATS_TESTS
+TEST_F(HTTP2DownstreamSessionTest, AcceptedSettingsMeasurement) {
+  flushRequestsAndLoop();
+  struct SettingsStats : TLHTTPCodecStats {
+    SettingsStats() : TLHTTPCodecStats("classic_settings_measurement") {
+    }
+    void recordIngressSettingsFrame(
+        const HTTP2SettingsRepetitions& repetitions) override {
+      frames.push_back(repetitions);
+    }
+    std::vector<HTTP2SettingsRepetitions> frames;
+  } stats;
+  httpSession_->addCodecFilter<HTTPCodecStatsFilter>(&stats,
+                                                     CodecProtocol::HTTP_2);
+  http2::writeSettings(requests_,
+                       {{SettingsId::INITIAL_WINDOW_SIZE, 100},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 200},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 300},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 400},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 500}});
+  clientCodec_->generateSettingsAck(requests_);
+  expectDetachSession();
+  flushRequestsAndLoop(true);
+  ASSERT_EQ(stats.frames.size(), 1);
+  EXPECT_EQ(stats.frames.front().counts[3], 5);
+}
+#endif
+
 TEST_F(HTTP2DownstreamSessionTest, TestDuplicateRequestStream) {
   // Send the following:
   // HEADERS id=1
@@ -4355,6 +4426,176 @@ TEST_F(HTTP2DownstreamSessionTest, InvariantViolation) {
 
   parseOutput(*clientCodec_);
   gracefulShutdown();
+}
+
+TEST_F(HTTP2DownstreamSessionTest, EarlyResponseRespectsConcurrentStreamLimit) {
+  folly::DelayedDestruction::DestructorGuard sessionGuard(httpSession_);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 1}});
+  EXPECT_FALSE(httpSession_->getServerEarlyResponseEnabled());
+  NiceMock<MockHTTPCodecCallback> callbacks;
+  clientCodec_->setCallback(&callbacks);
+  EXPECT_CALL(callbacks, onMessageComplete(_, _)).Times(2);
+
+  auto drain = [&] {
+    do {
+      eventBase_.loopOnce(EVLOOP_NONBLOCK);
+    } while (eventBase_.getNumLoopCallbacks() > 0);
+    parseOutput(*clientCodec_);
+  };
+  auto request = getPostRequest(/*contentLength=*/100);
+  request.getHeaders().add("Expect", "unsupported");
+  const auto first = sendRequest(request, /*eom=*/false);
+  auto firstHandler = addSimpleStrictHandler();
+  firstHandler->expectHeaders([&](std::shared_ptr<HTTPMessage>) {
+    firstHandler->txn_->sendHeaders(getResponse(417));
+    firstHandler->txn_->sendEOM();
+  });
+  flushRequests();
+  drain();
+  ASSERT_NE(firstHandler->txn_, nullptr);
+  EXPECT_TRUE(firstHandler->txn_->isEgressComplete());
+  EXPECT_FALSE(firstHandler->txn_->isIngressComplete());
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+
+  clientCodec_->generateSettingsAck(requests_);
+  const auto refused = sendRequest("/refused");
+  EXPECT_CALL(callbacks, onAbort(refused, ErrorCode::REFUSED_STREAM));
+  flushRequests();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+
+  firstHandler->expectBody();
+  firstHandler->expectEOM();
+  firstHandler->expectDetachTransaction();
+  clientCodec_->generateBody(requests_, first, makeBuf(100), folly::none, true);
+  flushRequests();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+
+  sendRequest("/after-ingress-eom");
+  auto nextHandler = addSimpleStrictHandler();
+  nextHandler->expectHeaders();
+  nextHandler->expectEOM();
+  flushRequests();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+
+  nextHandler->expectDetachTransaction();
+  nextHandler->txn_->sendHeaders(getResponse(200));
+  nextHandler->txn_->sendEOM();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  cleanup();
+}
+
+TEST_F(HTTP2DownstreamSessionTest, EarlyResponseTrailersReleaseStreamCredit) {
+  folly::DelayedDestruction::DestructorGuard sessionGuard(httpSession_);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 1}});
+  NiceMock<MockHTTPCodecCallback> callbacks;
+  clientCodec_->setCallback(&callbacks);
+  EXPECT_CALL(callbacks, onAbort(_, _)).Times(0);
+  EXPECT_CALL(callbacks, onMessageComplete(_, _)).Times(2);
+
+  auto drain = [&] {
+    do {
+      eventBase_.loopOnce(EVLOOP_NONBLOCK);
+    } while (eventBase_.getNumLoopCallbacks() > 0);
+    parseOutput(*clientCodec_);
+  };
+  const auto first = sendRequest(getPostRequest(0), /*eom=*/false);
+  auto firstHandler = addSimpleStrictHandler();
+  firstHandler->expectHeaders([&](std::shared_ptr<HTTPMessage>) {
+    firstHandler->txn_->sendHeaders(getResponse(200));
+    firstHandler->txn_->sendEOM();
+  });
+  flushRequests();
+  drain();
+  EXPECT_TRUE(firstHandler->txn_->isEgressComplete());
+  EXPECT_FALSE(firstHandler->txn_->isIngressComplete());
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+
+  clientCodec_->generateSettingsAck(requests_);
+  HTTPHeaders trailers;
+  trailers.add("Foo", "Bar");
+  firstHandler->expectTrailers();
+  firstHandler->expectEOM();
+  firstHandler->expectDetachTransaction();
+  clientCodec_->generateTrailers(requests_, first, trailers);
+  flushRequests();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+
+  sendRequest("/after-trailers");
+  auto nextHandler = addSimpleStrictHandler();
+  nextHandler->expectHeaders();
+  nextHandler->expectEOM([&] {
+    nextHandler->txn_->sendHeaders(getResponse(200));
+    nextHandler->txn_->sendEOM();
+  });
+  nextHandler->expectDetachTransaction();
+  flushRequests();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  cleanup();
+}
+
+TEST_F(HTTP2DownstreamSessionTest, EarlyResponseResetReleasesCreditOnce) {
+  folly::DelayedDestruction::DestructorGuard sessionGuard(httpSession_);
+  httpSession_->setEgressSettings({{SettingsId::MAX_CONCURRENT_STREAMS, 1}});
+  NiceMock<MockHTTPCodecCallback> callbacks;
+  clientCodec_->setCallback(&callbacks);
+
+  auto drain = [&] {
+    do {
+      eventBase_.loopOnce(EVLOOP_NONBLOCK);
+    } while (eventBase_.getNumLoopCallbacks() > 0);
+    parseOutput(*clientCodec_);
+  };
+  const auto first = sendRequest(getPostRequest(100), /*eom=*/false);
+  auto firstHandler = addSimpleStrictHandler();
+  firstHandler->expectHeaders([&](std::shared_ptr<HTTPMessage>) {
+    firstHandler->txn_->sendHeaders(getResponse(200));
+    firstHandler->txn_->sendEOM();
+  });
+  flushRequests();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  firstHandler->txn_->incrementPendingByteEvents();
+  firstHandler->txn_->sendAbort(ErrorCode::NO_ERROR);
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+
+  clientCodec_->generateSettingsAck(requests_);
+  sendRequest("/after-reset");
+  auto nextHandler = addSimpleStrictHandler();
+  nextHandler->expectHeaders();
+  nextHandler->expectEOM();
+  EXPECT_CALL(callbacks, onAbort(first, ErrorCode::NO_ERROR));
+  flushRequests();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  EXPECT_EQ(onTransactionSymmetricCounter, 2);
+
+  firstHandler->expectDetachTransaction();
+  firstHandler->txn_->decrementPendingByteEvents();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 1);
+  EXPECT_EQ(onTransactionSymmetricCounter, 1);
+
+  nextHandler->expectDetachTransaction();
+  nextHandler->txn_->sendHeaders(getResponse(200));
+  nextHandler->txn_->sendEOM();
+  drain();
+  EXPECT_EQ(httpSession_->getNumIncomingStreams(), 0);
+  EXPECT_EQ(onTransactionSymmetricCounter, 0);
+  cleanup();
 }
 
 TEST_F(HTTP2DownstreamSessionTest, EnableServerEarlyResponse) {

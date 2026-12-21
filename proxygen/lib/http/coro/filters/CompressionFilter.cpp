@@ -8,10 +8,6 @@
 
 #include "proxygen/lib/http/coro/filters/CompressionFilter.h"
 
-namespace {
-using folly::coro::co_error;
-}
-
 #define CompressionFailedError \
   HTTPError(HTTPErrorCode::INTERNAL_ERROR, "CompressionFilter failed")
 
@@ -35,7 +31,8 @@ folly::coro::Task<HTTPHeaderEvent> CompressionFilter::readHeaderEvent() {
   // try to create compressor
   compressor_ = params_->value().compressorFactory();
   if (!compressor_ || compressor_->hasError()) {
-    co_yield co_error(CompressionFailedError);
+    headerEvent.emplaceException(CompressionFailedError);
+    co_yield folly::coro::co_result(std::move(headerEvent));
   }
 
   // always set compressed req/res to chunked
@@ -48,6 +45,11 @@ folly::coro::Task<HTTPHeaderEvent> CompressionFilter::readHeaderEvent() {
 
 folly::coro::Task<HTTPBodyEvent> CompressionFilter::readBodyEvent(
     uint32_t max) {
+  if (pendingOutput_) {
+    auto event = takeOutput(max);
+    auto guard = folly::makeGuard(lifetime(event));
+    co_return event;
+  }
   // check if there's a pending event (i.e. trailer), deliver before reading
   // from source
   if (pendingBodyEvent_) {
@@ -58,16 +60,20 @@ folly::coro::Task<HTTPBodyEvent> CompressionFilter::readBodyEvent(
     co_yield folly::coro::co_result(std::move(bodyEvent));
   }
 
+  if (max == 0) {
+    co_return HTTPBodyEvent{};
+  }
+
+  captureStreamID();
   auto bodyEvent =
       co_await co_awaitTry(readBodyEventImpl(max, /*deleteOnDone=*/false));
-  // note: guard is dismissed below if we need to buffer the trailers until next
-  // ::readBodyEvent(). Dismissing guard prevents source being deleted if eom
-  // was read in current bodyEvent
-  auto guard = folly::makeGuard(lifetime(bodyEvent));
+  folly::Try<HTTPBodyEvent> result{HTTPBodyEvent{}};
+  auto guard = folly::makeGuard(lifetime(result));
 
   // passthru on skipCompression flag or body exception
   if (skipCompression_ || bodyEvent.hasException()) {
-    co_yield folly::coro::co_result(std::move(bodyEvent));
+    result = std::move(bodyEvent);
+    co_yield folly::coro::co_result(std::move(result));
   }
 
   // try to compress body, validate success
@@ -77,37 +83,69 @@ folly::coro::Task<HTTPBodyEvent> CompressionFilter::readBodyEvent(
     auto* pBuf = bodyEvent->event.body.empty() ? &emptyBuf : body->front();
     auto compressed = compressor_->compress(pBuf, bodyEvent->eom);
     if (compressor_->hasError()) {
-      co_yield co_error(CompressionFailedError);
+      result.emplaceException(CompressionFailedError);
+      co_yield folly::coro::co_result(std::move(result));
     }
     // replace with compressed body
     bodyEvent->event.body = std::move(compressed);
-    co_yield folly::coro::co_result(std::move(bodyEvent));
-  }
-
-  // there may be remaining unflushed data in compressor, if so that data
-  // should be inserted before non-body eom event (note that trailer flag is
-  // identical to bodyEvent->eom)
-  if (bodyEvent->eom) {
+    pendingOutput_.emplace(std::move(*bodyEvent));
+  } else if (bodyEvent->eom) {
     // force flushing pending data in compressor and verify success
     folly::IOBuf emptyBuf{};
     auto compressed = compressor_->compress(&emptyBuf, /*trailer=*/true);
     if (compressor_->hasError()) {
-      co_yield co_error(CompressionFailedError);
+      result.emplaceException(CompressionFailedError);
+      co_yield folly::coro::co_result(std::move(result));
     }
     // if no remaining unflushed data, return bodyEvent as is
     if (compressed == nullptr || compressed->empty()) {
-      co_yield folly::coro::co_result(std::move(bodyEvent));
+      result = std::move(bodyEvent);
+      co_yield folly::coro::co_result(std::move(result));
     }
 
-    // need to buffer trailers, dismiss guard as mentioned above
     CHECK(!pendingBodyEvent_);
     pendingBodyEvent_.emplace(std::move(*bodyEvent));
-    guard.dismiss();
-    // eom=false; there's a pending event to be delivered via next
-    // ::readBodyEvent
-    co_return HTTPBodyEvent(std::move(compressed), /*trailer=*/false);
+    pendingOutput_.emplace(std::move(compressed), false);
+  } else {
+    result = std::move(bodyEvent);
+    co_yield folly::coro::co_result(std::move(result));
   }
 
-  co_yield folly::coro::co_result(std::move(bodyEvent));
+  result.emplace(takeOutput(max));
+  co_yield folly::coro::co_result(std::move(result));
+}
+
+HTTPBodyEvent CompressionFilter::takeOutput(uint32_t max) {
+  HTTPBodyEvent event;
+  if (pendingOutput_->event.body.chainLength() > max) {
+    event = HTTPBodyEvent(pendingOutput_->event.body.splitAtMost(max), false);
+  } else {
+    event = std::move(*pendingOutput_);
+    pendingOutput_.reset();
+  }
+  auto body = event.event.body.move();
+  if (body && body->computeChainDataLength() != 0) {
+    if (body->computeChainDataLength() < body->computeChainCapacity() / 2) {
+      if (body->isChained()) {
+        body->coalesceWithHeadroomTailroom(0, 0);
+      } else {
+        body = folly::IOBuf::copyBuffer(body->data(), body->length());
+      }
+    }
+    event.event.body = std::move(body);
+  }
+  return event;
+}
+
+void CompressionFilter::stopReading(
+    folly::Optional<const HTTPErrorCode> error) noexcept {
+  pendingOutput_.reset();
+  pendingBodyEvent_.reset();
+  compressor_.reset();
+  if (readable()) {
+    HTTPSourceFilter::stopReading(error);
+  } else if (heapAllocated_) {
+    delete this;
+  }
 }
 } // namespace proxygen::coro

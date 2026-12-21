@@ -58,6 +58,9 @@ class HQFramedCodec : public HTTPCodec {
   }
 
   void setParserPaused(bool paused) override {
+    if (ingressStopped_) {
+      return;
+    }
     bool resumed = parserPaused_ && !paused;
     parserPaused_ = paused;
     if (!paused && deferredEOF_) {
@@ -70,6 +73,13 @@ class HQFramedCodec : public HTTPCodec {
 
   void setResumeHook(folly::Function<void()> resumeHook) {
     resumeHook_ = std::move(resumeHook);
+  }
+
+  // Permanent: setParserPaused() does not resume the parser after this.
+  void stopIngress() {
+    ingressStopped_ = true;
+    parserPaused_ = true;
+    callback_ = nullptr;
   }
 
   // Invoked when ingress parsing stops with the parser paused.
@@ -339,6 +349,7 @@ class HQFramedCodec : public HTTPCodec {
   hq::FrameHeader curHeader_;
   bool parserPaused_{false};
   bool deferredEOF_{false};
+  bool ingressStopped_{false};
 
  private:
   ParseResult parseFrame(folly::io::Cursor& cursor);

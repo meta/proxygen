@@ -12,6 +12,9 @@
 
 #include <folly/io/Cursor.h>
 
+#include <algorithm>
+#include <limits>
+
 using folly::IOBuf;
 
 namespace proxygen::decompression {
@@ -123,6 +126,84 @@ std::unique_ptr<IOBuf> ZlibStreamDecompressor::decompress(const IOBuf* in) {
       return out;
     }
   }
+}
+
+BoundedStreamDecompressor::Result ZlibStreamDecompressor::decompress(
+    InputRange input, OutputRange output) {
+  if (hasError()) {
+    return {.status = Status::ERROR};
+  }
+  if (finished()) {
+    if (input.size == 0) {
+      return {.status = Status::FINISHED};
+    }
+    status_ = Z_STREAM_ERROR;
+    return {.status = Status::ERROR};
+  }
+  if (output.size == 0) {
+    return {.status = Status::NEEDS_OUTPUT};
+  }
+
+  const auto inputSize =
+      std::min(input.size, size_t{std::numeric_limits<uInt>::max()});
+  const auto outputSize = static_cast<size_t>(maxBytesForNextDecode(
+      std::min(output.size, size_t{std::numeric_limits<uInt>::max()}),
+      maxIngressBytes_,
+      totalOutputBytes_));
+  zlibStream_.next_in = const_cast<uint8_t*>(input.data);
+  zlibStream_.avail_in = static_cast<uInt>(inputSize);
+  zlibStream_.next_out = output.data;
+  zlibStream_.avail_out = static_cast<uInt>(outputSize);
+  status_ = inflate(&zlibStream_, Z_PARTIAL_FLUSH);
+
+  const size_t inputConsumed = inputSize - zlibStream_.avail_in;
+  const size_t outputProduced = outputSize - zlibStream_.avail_out;
+  if (inputConsumed > std::numeric_limits<uint64_t>::max() - totalInputBytes_ ||
+      outputProduced >
+          std::numeric_limits<uint64_t>::max() - totalOutputBytes_) {
+    status_ = Z_STREAM_ERROR;
+    return {.inputConsumed = inputConsumed, .status = Status::ERROR};
+  }
+  totalInputBytes_ += inputConsumed;
+  totalOutputBytes_ += outputProduced;
+  if (exceedsMaxDecompressionRatio(
+          totalInputBytes_, totalOutputBytes_, maxDecompressionRatio_) ||
+      exceedsMaxIngressBytes(totalOutputBytes_, maxIngressBytes_)) {
+    status_ = Z_STREAM_ERROR;
+    return {.inputConsumed = inputConsumed, .status = Status::ERROR};
+  }
+
+  if (status_ == Z_STREAM_END) {
+    if (inputConsumed != input.size) {
+      status_ = Z_STREAM_ERROR;
+      return {.inputConsumed = inputConsumed, .status = Status::ERROR};
+    }
+    return {.inputConsumed = inputConsumed,
+            .outputProduced = outputProduced,
+            .status = Status::FINISHED};
+  }
+  if (status_ == Z_BUF_ERROR) {
+    status_ = Z_OK;
+  } else if (status_ != Z_OK) {
+    return {.inputConsumed = inputConsumed, .status = Status::ERROR};
+  }
+  if (outputProduced == outputSize) {
+    return {.inputConsumed = inputConsumed,
+            .outputProduced = outputProduced,
+            .status = Status::NEEDS_OUTPUT};
+  }
+  if (inputConsumed == input.size) {
+    return {.inputConsumed = inputConsumed,
+            .outputProduced = outputProduced,
+            .status = Status::NEEDS_INPUT};
+  }
+  if (inputConsumed == 0 && outputProduced == 0) {
+    status_ = Z_STREAM_ERROR;
+    return {.status = Status::ERROR};
+  }
+  return {.inputConsumed = inputConsumed,
+          .outputProduced = outputProduced,
+          .status = Status::PROGRESS};
 }
 
 } // namespace proxygen::decompression

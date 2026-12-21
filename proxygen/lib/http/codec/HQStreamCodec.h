@@ -9,6 +9,7 @@
 #pragma once
 
 #include <folly/Function.h>
+#include <folly/io/async/DelayedDestruction.h>
 
 #include <proxygen/lib/http/codec/HQFramedCodec.h>
 #include <proxygen/lib/http/codec/HQFramer.h>
@@ -24,7 +25,8 @@ namespace hq {
 
 class HQStreamCodec
     : public HQFramedCodec
-    , public HPACK::StreamingCallback {
+    , public HPACK::StreamingCallback
+    , public folly::DelayedDestruction {
  public:
   HQStreamCodec() = delete;
   HQStreamCodec(StreamID streamId,
@@ -74,10 +76,12 @@ class HQStreamCodec
   }
 
   size_t onIngress(const folly::IOBuf& buf) override {
+    DestructorGuard guard(this);
     return onFramedIngress(buf);
   }
 
   void onIngressEOF() override {
+    DestructorGuard guard(this);
     if (onFramedIngressEOF() && callback_) {
       auto g = folly::makeGuard(activationHook_());
       callback_->onMessageComplete(streamId_, false);

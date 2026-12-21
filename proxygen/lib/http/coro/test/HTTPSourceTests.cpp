@@ -129,6 +129,191 @@ class HTTPStreamSourceTest : public testing::Test {
   bool terminateLoopOnComplete_{true};
 };
 
+class MetadataFixedSource : public HTTPFixedSource {
+ public:
+  explicit MetadataFixedSource(size_t bodySize = 1, size_t* destroyed = nullptr)
+      : HTTPFixedSource(makeResponse(200), makeBuf(bodySize)),
+        destroyed_(destroyed) {
+  }
+  ~MetadataFixedSource() override {
+    if (destroyed_) {
+      ++*destroyed_;
+    }
+  }
+  folly::Optional<uint64_t> getStreamID() const noexcept override {
+    ++idQueries;
+    return id;
+  }
+  void setReadTimeout(std::chrono::milliseconds value) noexcept override {
+    timeout = value;
+    ++timeoutCalls;
+  }
+  folly::Optional<uint64_t> id;
+  std::chrono::milliseconds timeout{0};
+  size_t timeoutCalls{0};
+  mutable size_t idQueries{0};
+
+ private:
+  size_t* destroyed_;
+};
+
+class CachedMetadataFilter : public HTTPSourceFilterWithCachedStreamID {
+ public:
+  using HTTPSourceFilterWithCachedStreamID::HTTPSourceFilterWithCachedStreamID;
+
+  std::string_view getFilterName() const noexcept override {
+    return "CachedMetadata";
+  }
+
+  folly::coro::Task<HTTPBodyEvent> readBodyEvent(
+      uint32_t max = UINT32_MAX) override {
+    captureStreamID();
+    co_return co_await readBodyEventImpl(max);
+  }
+};
+
+class ReentrantStopSource : public MetadataFixedSource {
+ public:
+  void stopReading(
+      folly::Optional<const HTTPErrorCode> error) noexcept override {
+    auto callback = std::move(onStop);
+    callback();
+    HTTPFixedSource::stopReading(error);
+  }
+  folly::Function<void()> onStop;
+};
+
+CO_TEST(SourceFilterTest, OptionalMetadataAcrossSourceLifetime) {
+  HTTPSourceHolder filter;
+  EXPECT_FALSE(filter.getStreamID());
+  filter.setReadTimeout(std::chrono::seconds(1));
+  MetadataFixedSource source;
+  filter.setSource(&source);
+  EXPECT_FALSE(filter.getStreamID());
+  source.id = 0;
+  EXPECT_EQ(filter.getStreamID(), uint64_t{0});
+  source.id = 7;
+  EXPECT_EQ(filter.getStreamID(), uint64_t{7});
+  filter.setReadTimeout(std::chrono::seconds(2));
+  EXPECT_EQ(source.timeout, std::chrono::seconds(2));
+  EXPECT_EQ(source.timeoutCalls, 1);
+  EXPECT_EQ(filter.release(), &source);
+  EXPECT_FALSE(filter.getStreamID());
+  filter.setReadTimeout(std::chrono::seconds(3));
+  EXPECT_EQ(source.timeoutCalls, 1);
+  filter.setSource(&source);
+  co_await filter.readHeaderEvent();
+  auto body = co_await filter.readBodyEvent();
+  EXPECT_TRUE(body.eom);
+  EXPECT_FALSE(filter.readable());
+  EXPECT_FALSE(filter.getStreamID());
+  filter.setReadTimeout(std::chrono::seconds(4));
+  EXPECT_EQ(source.timeoutCalls, 1);
+}
+
+CO_TEST(SourceFilterTest,
+        CachedMetadataHandlesLateAttachmentAndTerminalSource) {
+  for (auto id : {folly::Optional<uint64_t>{},
+                  folly::Optional<uint64_t>{0},
+                  folly::Optional<uint64_t>{7}}) {
+    size_t destroyed = 0;
+    HTTPSourceHolder forwarding;
+    CachedMetadataFilter filter(&forwarding);
+    EXPECT_FALSE(filter.getStreamID());
+    auto* source = new MetadataFixedSource(1, &destroyed);
+    source->setHeapAllocated();
+    source->id = id;
+    forwarding.setSource(source);
+    EXPECT_EQ(filter.getStreamID(), id);
+    co_await filter.readHeaderEvent();
+    auto body = co_await filter.readBodyEvent();
+    EXPECT_TRUE(body.eom);
+    EXPECT_EQ(destroyed, 1);
+    EXPECT_FALSE(filter.readable());
+    EXPECT_EQ(filter.getStreamID(), id);
+    filter.setReadTimeout(std::chrono::seconds(1));
+  }
+}
+
+CO_TEST(SourceFilterTest, CachedMetadataFollowsChangesWhileAttached) {
+  MetadataFixedSource source(3);
+  CachedMetadataFilter filter(&source);
+  for (auto id : {folly::Optional<uint64_t>{7},
+                  folly::Optional<uint64_t>{},
+                  folly::Optional<uint64_t>{0}}) {
+    source.id = id;
+    EXPECT_EQ(filter.getStreamID(), id);
+    auto body = co_await filter.readBodyEvent(1);
+    EXPECT_EQ(body.eom, id == folly::Optional<uint64_t>{0});
+    EXPECT_EQ(filter.getStreamID(), id);
+  }
+  EXPECT_FALSE(filter.readable());
+}
+
+CO_TEST(SourceFilterTest, CachedMetadataResetsOnReleaseAndRebind) {
+  size_t destroyed = 0;
+  CachedMetadataFilter filter;
+  HTTPSourceFilter& base = filter;
+  auto* first = new MetadataFixedSource(2, &destroyed);
+  first->setHeapAllocated();
+  first->id = 7;
+  base.setSource(first);
+  EXPECT_FALSE((co_await filter.readBodyEvent(1)).eom);
+  EXPECT_EQ(base.release(), first);
+  EXPECT_FALSE(filter.getStreamID());
+  first->stopReading(folly::none);
+  EXPECT_EQ(destroyed, 1);
+
+  auto* second = new MetadataFixedSource(2, &destroyed);
+  second->setHeapAllocated();
+  second->id = 9;
+  base.setSource(second);
+  EXPECT_FALSE((co_await filter.readBodyEvent(1)).eom);
+  auto* third = new MetadataFixedSource(1, &destroyed);
+  third->setHeapAllocated();
+  base.setSource(third);
+  EXPECT_EQ(destroyed, 2);
+  EXPECT_FALSE(filter.getStreamID());
+  EXPECT_TRUE((co_await filter.readBodyEvent()).eom);
+  EXPECT_EQ(destroyed, 3);
+  EXPECT_FALSE(filter.getStreamID());
+}
+
+TEST(SourceFilterTest, ReplacementMaySynchronouslyConsumeNewSource) {
+  ReentrantStopSource previous;
+  MetadataFixedSource replacement;
+  replacement.id = 42;
+  CachedMetadataFilter filter(&previous);
+  previous.onStop = [&] {
+    EXPECT_TRUE(folly::coro::blockingWait(filter.readBodyEvent()).eom);
+    EXPECT_EQ(filter.getStreamID(), uint64_t{42});
+  };
+  filter.setSource(&replacement);
+  EXPECT_FALSE(filter.readable());
+  EXPECT_EQ(filter.getStreamID(), uint64_t{42});
+}
+
+TEST(SourceFilterTest, ReplacementMaySynchronouslyDestroyFilter) {
+  ReentrantStopSource previous;
+  size_t destroyed = 0;
+  auto* replacement = new MetadataFixedSource(1, &destroyed);
+  replacement->setHeapAllocated();
+  auto* filter = new CachedMetadataFilter(&previous);
+  previous.onStop = [filter] { delete filter; };
+  filter->setSource(replacement);
+  EXPECT_EQ(destroyed, 1);
+}
+
+CO_TEST(SourceFilterTest, ForwardingReadsDoNotQueryMetadata) {
+  MetadataFixedSource source;
+  HTTPSourceHolder first(&source);
+  HTTPSourceHolder second(&first);
+  HTTPSourceHolder third(&second);
+  co_await third.readHeaderEvent();
+  EXPECT_TRUE((co_await third.readBodyEvent()).eom);
+  EXPECT_EQ(source.idQueries, 0);
+}
+
 CO_TEST(FixedSourceTest, BasicCopyTest) {
   InSequence seq;
 

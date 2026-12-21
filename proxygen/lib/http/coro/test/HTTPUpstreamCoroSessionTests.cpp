@@ -1476,6 +1476,44 @@ TEST_P(H1UpstreamSessionTest, CodecHTTPError) {
   expectedError_ = TransportErrorCode::NETWORK_ERROR;
 }
 
+CO_TEST_P_X(H1UpstreamSessionTest,
+            LeadingBlankLinesOverflowCancelsPendingRequest) {
+  struct TrackedRequestSource : TimeoutSource {
+    TrackedRequestSource(size_t &destructions, folly::coro::Baton &bodyStarted)
+        : TimeoutSource(std::make_unique<HTTPMessage>(getPostRequest(100))),
+          destructions_(destructions),
+          bodyStarted_(bodyStarted) {
+    }
+    ~TrackedRequestSource() override {
+      ++destructions_;
+    }
+    folly::coro::Task<HTTPBodyEvent> readBodyEvent(uint32_t max) override {
+      bodyStarted_.post();
+      co_return co_await TimeoutSource::readBodyEvent(max);
+    }
+    size_t &destructions_;
+    folly::coro::Baton &bodyStarted_;
+  };
+  size_t destructions = 0;
+  folly::coro::Baton bodyStarted;
+  EXPECT_CALL(lifecycleObs_, onTransactionDetached(_)).Times(1);
+  EXPECT_CALL(lifecycleObs_, onDestroy(_)).Times(1);
+  auto responseSource = co_await session_->sendRequest(
+      new TrackedRequestSource(destructions, bodyStarted));
+  co_await bodyStarted;
+  EXPECT_EQ(destructions, 0);
+  transport_->addReadEvent(folly::IOBuf::copyBuffer(std::string(82'000, '\n')),
+                           false);
+  auto headerEvent = co_await co_awaitTry(folly::coro::timeoutNoDiscard(
+      responseSource.readHeaderEvent(), std::chrono::seconds(1)));
+  EXPECT_TRUE(headerEvent.hasException());
+  EXPECT_EQ(getHTTPError(headerEvent).code, HTTPErrorCode::PROTOCOL_ERROR);
+  co_await rescheduleN(5);
+  EXPECT_EQ(destructions, 1);
+  EXPECT_TRUE(transportState_.closedWithReset);
+  expectedError_ = TransportErrorCode::NETWORK_ERROR;
+}
+
 CO_TEST_P_X(H2QUpstreamSessionTest, CodecHTTPError) {
   auto responseSource =
       co_await session_->sendRequest(HTTPFixedSource::makeFixedRequest("/"));

@@ -1664,6 +1664,195 @@ TEST_F(HTTP2CodecTest, BasicSetting) {
   EXPECT_EQ(callbacks_.sessionErrors, 0);
 }
 
+class HTTP2CodecSettingsTest
+    : public HTTP2CodecTest
+    , public WithParamInterface<TransportDirection> {
+ public:
+  void SetUp() override {
+    HTTP2CodecTest::SetUp();
+    if (GetParam() == TransportDirection::UPSTREAM) {
+      SetUpUpstreamTest();
+      parseUpstream();
+      callbacks_.reset();
+    }
+    codec().setRejectRepeatedSettings(true);
+  }
+
+  HTTP2Codec& codec() {
+    return GetParam() == TransportDirection::UPSTREAM ? upstreamCodec_
+                                                      : downstreamCodec_;
+  }
+
+  void parseSettings() {
+    parseImpl(codec(), {});
+  }
+
+  std::deque<SettingPair> receivedSettings() const {
+    std::deque<SettingPair> settings;
+    for (const auto& setting : callbacks_.ingressSettings) {
+      settings.emplace_back(setting.id, setting.value);
+    }
+    return settings;
+  }
+
+  void expectSettingsError(ErrorCode code) {
+    EXPECT_EQ(callbacks_.settings, 0);
+    EXPECT_EQ(callbacks_.streamErrors, 0);
+    EXPECT_EQ(callbacks_.sessionErrors, 1);
+    ASSERT_NE(callbacks_.lastParseError, nullptr);
+    EXPECT_EQ(callbacks_.lastParseError->getCodecStatusCode(), code);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(Directions,
+                         HTTP2CodecSettingsTest,
+                         Values(TransportDirection::UPSTREAM,
+                                TransportDirection::DOWNSTREAM));
+
+TEST_P(HTTP2CodecSettingsTest, RepeatedSettingsAtLimit) {
+  std::deque<SettingPair> settings;
+  for (uint32_t i = 0; i < 4; ++i) {
+    settings.emplace_back(SettingsId::INITIAL_WINDOW_SIZE, 1000 + i % 2);
+    settings.emplace_back(SettingsId::MAX_CONCURRENT_STREAMS, 100 + i);
+  }
+  for (int frame = 0; frame < 2; ++frame) {
+    callbacks_.reset();
+    http2::writeSettings(output_, settings);
+    parseSettings();
+    EXPECT_EQ(callbacks_.settings, 1);
+    EXPECT_EQ(callbacks_.sessionErrors, 0);
+    EXPECT_EQ(receivedSettings(), settings);
+    EXPECT_EQ(codec().getIngressSettings()->getSetting(
+                  SettingsId::INITIAL_WINDOW_SIZE, 0),
+              1001);
+  }
+  callbacks_.reset();
+  http2::writeSettingsAck(output_);
+  parseSettings();
+  EXPECT_EQ(callbacks_.settings, 0);
+  EXPECT_EQ(callbacks_.settingsAcks, 1);
+  EXPECT_EQ(callbacks_.sessionErrors, 0);
+}
+
+TEST_P(HTTP2CodecSettingsTest, RepeatedSettingsExplicitlyDisabled) {
+  codec().setRejectRepeatedSettings(false);
+  codec().setStrictValidation(true);
+  const std::deque<SettingPair> settings(
+      5, {SettingsId::INITIAL_WINDOW_SIZE, 1000});
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  EXPECT_EQ(callbacks_.settings, 1);
+  EXPECT_EQ(callbacks_.sessionErrors, 0);
+  EXPECT_EQ(receivedSettings(), settings);
+}
+
+TEST_P(HTTP2CodecSettingsTest, RepeatedSettingsOverLimit) {
+  http2::writeSettings(
+      output_,
+      std::deque<SettingPair>(5, {SettingsId::INITIAL_WINDOW_SIZE, 1000}));
+  parseSettings();
+  expectSettingsError(ErrorCode::ENHANCE_YOUR_CALM);
+  ASSERT_NE(callbacks_.lastParseError, nullptr);
+  EXPECT_EQ(callbacks_.lastParseError->getContext(),
+            "settings-too-many-repeats");
+  EXPECT_THAT(callbacks_.lastParseError->what(),
+              HasSubstr("setting=4 limit=4"));
+}
+
+TEST_P(HTTP2CodecSettingsTest, AlternatingSettingsOverLimit) {
+  std::deque<SettingPair> settings;
+  for (uint32_t i = 0; i < 5; ++i) {
+    settings.emplace_back(SettingsId::INITIAL_WINDOW_SIZE, 1000 + i % 2);
+    settings.emplace_back(SettingsId::MAX_CONCURRENT_STREAMS, 100 + i);
+  }
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  expectSettingsError(ErrorCode::ENHANCE_YOUR_CALM);
+}
+
+TEST_P(HTTP2CodecSettingsTest, NonWindowSettingsOverLimit) {
+  http2::writeSettings(
+      output_,
+      std::deque<SettingPair>(5, {SettingsId::MAX_HEADER_LIST_SIZE, 1000}));
+  parseSettings();
+  expectSettingsError(ErrorCode::ENHANCE_YOUR_CALM);
+}
+
+TEST_P(HTTP2CodecSettingsTest, InvalidValueBeforeRepeatLimitIsProtocolError) {
+  std::deque<SettingPair> settings{
+      {SettingsId::INITIAL_WINDOW_SIZE, 1000},
+      {SettingsId::INITIAL_WINDOW_SIZE, 0xffffffff},
+      {SettingsId::INITIAL_WINDOW_SIZE, 1000},
+      {SettingsId::INITIAL_WINDOW_SIZE, 1000},
+      {SettingsId::INITIAL_WINDOW_SIZE, 1000}};
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  expectSettingsError(ErrorCode::PROTOCOL_ERROR);
+}
+
+TEST_P(HTTP2CodecSettingsTest, RejectedSettingDoesNotChangeFrameSize) {
+  std::deque<SettingPair> settings(4, {SettingsId::MAX_FRAME_SIZE, 20000});
+  settings.emplace_back(SettingsId::MAX_FRAME_SIZE, 32768);
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  expectSettingsError(ErrorCode::ENHANCE_YOUR_CALM);
+  EXPECT_EQ(
+      codec().getIngressSettings()->getSetting(SettingsId::MAX_FRAME_SIZE, 0),
+      20000);
+}
+
+TEST_P(HTTP2CodecSettingsTest, InvalidFifthValueRetainsProtocolError) {
+  std::deque<SettingPair> settings(4, {SettingsId::MAX_FRAME_SIZE, 20000});
+  settings.emplace_back(SettingsId::MAX_FRAME_SIZE, 0);
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  expectSettingsError(ErrorCode::PROTOCOL_ERROR);
+  EXPECT_EQ(
+      codec().getIngressSettings()->getSetting(SettingsId::MAX_FRAME_SIZE, 0),
+      20000);
+}
+
+TEST_P(HTTP2CodecSettingsTest,
+       HeaderTableSizeAppliedBeforeLaterInvalidSetting) {
+  const std::deque<SettingPair> settings{{SettingsId::HEADER_TABLE_SIZE, 2048},
+                                         {SettingsId::HEADER_TABLE_SIZE, 1024},
+                                         {SettingsId::MAX_FRAME_SIZE, 0},
+                                         {SettingsId::HEADER_TABLE_SIZE, 4096}};
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  expectSettingsError(ErrorCode::PROTOCOL_ERROR);
+  EXPECT_EQ(codec().getCompressionInfo().egress.headerTableSize_, 1024);
+  EXPECT_EQ(codec().getIngressSettings()->getSetting(
+                SettingsId::HEADER_TABLE_SIZE, 0),
+            1024);
+}
+
+TEST_P(HTTP2CodecSettingsTest, RejectedSettingDoesNotChangeHeaderTableSize) {
+  std::deque<SettingPair> settings(4, {SettingsId::HEADER_TABLE_SIZE, 2048});
+  settings.emplace_back(SettingsId::HEADER_TABLE_SIZE, 1024);
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  expectSettingsError(ErrorCode::ENHANCE_YOUR_CALM);
+  EXPECT_EQ(codec().getCompressionInfo().egress.headerTableSize_, 2048);
+  EXPECT_EQ(codec().getIngressSettings()->getSetting(
+                SettingsId::HEADER_TABLE_SIZE, 0),
+            2048);
+}
+
+TEST_P(HTTP2CodecSettingsTest, RepeatedUnknownSettingsIgnored) {
+  // Unknown wire IDs are valid inputs despite having no named enumerator.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  std::deque<SettingPair> settings(16, {SettingsId(200), 1000});
+  settings.emplace_back(SettingsId::INITIAL_WINDOW_SIZE, 1000);
+  http2::writeSettings(output_, settings);
+  parseSettings();
+  EXPECT_EQ(callbacks_.settings, 1);
+  EXPECT_EQ(callbacks_.sessionErrors, 0);
+  const std::deque<SettingPair> expected{
+      {SettingsId::INITIAL_WINDOW_SIZE, 1000}};
+  EXPECT_EQ(receivedSettings(), expected);
+}
+
 constexpr auto kWtFlowControlSettings =
     std::array{SettingsId::WT_INITIAL_MAX_DATA,
                SettingsId::WT_INITIAL_MAX_STREAM_DATA_UNI,
@@ -1978,6 +2167,52 @@ TEST_F(HTTP2CodecTest, ConcurrentStreams) {
   EXPECT_EQ(callbacks_.streamErrors, 1);
   EXPECT_EQ(callbacks_.lastParseError->getCodecStatusCode(),
             ErrorCode::REFUSED_STREAM);
+}
+
+TEST_F(HTTP2CodecTest, ContinuationRespectsMaxConcurrentStreams) {
+  auto settings = downstreamCodec_.getEgressSettings();
+  settings->setSetting(SettingsId::MAX_CONCURRENT_STREAMS, 0);
+
+  HTTPMessage req = getBigGetRequest("/refused");
+  req.getHeaders().add("x-hpack-reuse", "reusable-value");
+  auto id = upstreamCodec_.createStream();
+  NiceMock<MockHTTPCodecCallback> generatorCallback;
+  upstreamCodec_.setCallback(&generatorCallback);
+  uint32_t continuationFrames = 0;
+  EXPECT_CALL(generatorCallback, onGenerateFrameHeader(_, _, _, _))
+      .Times(2)
+      .WillRepeatedly(
+          [&](HTTPCodec::StreamID, uint8_t type, uint64_t, uint16_t) {
+            if (type == static_cast<uint8_t>(http2::FrameType::CONTINUATION)) {
+              ++continuationFrames;
+            }
+          });
+  upstreamCodec_.generateHeader(output_, id, req, true /* eom */);
+  EXPECT_EQ(continuationFrames, 1);
+  upstreamCodec_.setCallback(&callbacks_);
+
+  parse();
+  EXPECT_EQ(callbacks_.messageBegin, 0);
+  EXPECT_EQ(callbacks_.headersComplete, 0);
+  EXPECT_EQ(callbacks_.messageComplete, 0);
+  EXPECT_EQ(callbacks_.streamErrors, 1);
+  EXPECT_EQ(callbacks_.sessionErrors, 0);
+  ASSERT_NE(callbacks_.lastParseError, nullptr);
+  EXPECT_EQ(callbacks_.lastParseError->getCodecStatusCode(),
+            ErrorCode::REFUSED_STREAM);
+
+  settings->setSetting(SettingsId::MAX_CONCURRENT_STREAMS, 1);
+  callbacks_.reset();
+  req = getGetRequest("/accepted");
+  req.getHeaders().add("x-hpack-reuse", "reusable-value");
+  id = upstreamCodec_.createStream();
+  upstreamCodec_.generateHeader(output_, id, req);
+  parse();
+  callbacks_.expectMessage(false, 2, "/accepted");
+
+  upstreamCodec_.generateEOM(output_, id);
+  parse();
+  callbacks_.expectMessage(true, 2, "/accepted");
 }
 
 TEST_F(HTTP2CodecTest, BasicRFC9218Priority) {
