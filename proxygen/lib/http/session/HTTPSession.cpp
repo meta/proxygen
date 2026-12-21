@@ -38,6 +38,8 @@ using wangle::TransportInfo;
 namespace {
 static const uint32_t kMinReadSize = 1460;
 static const uint32_t kWriteReadyMax = 65536;
+constexpr uint64_t kRetainedTransactionDrainMultiplier = 2;
+constexpr uint64_t kRetainedTransactionHardLimitMultiplier = 3;
 
 // Lower = higher latency, better prioritization
 // Higher = lower latency, less prioritization
@@ -279,6 +281,7 @@ void HTTPSession::setEgressSettings(const SettingsList& inSettings) {
         maxConcurrentIncomingStreams_ = setting.value;
       }
     }
+    enforceRetainedTransactionLimit();
   }
 }
 
@@ -900,6 +903,9 @@ void HTTPSession::onAbort(HTTPCodec::StreamID streamID, ErrorCode code) {
   ex.setCodecStatusCode(code);
   DestructorGuard dg(this);
 
+  if (isDownstream() && codec_.getProtocol() == CodecProtocol::HTTP_2) {
+    decrementTransactionCount(txn, true, true);
+  }
   txn->onPeerAbort(HTTPException::Direction::INGRESS_AND_EGRESS, ex);
   txn->onError(ex);
 }
@@ -2312,11 +2318,36 @@ HTTPTransaction* HTTPSession::createTransaction(
     incrementIncomingStreams(txn);
   }
 
+  enforceRetainedTransactionLimit();
   if (infoCallback_) {
     infoCallback_->onTransactionAttached(*this);
   }
 
   return txn;
+}
+
+void HTTPSession::enforceRetainedTransactionLimit() {
+  if (!isDownstream() || codec_.getProtocol() != CodecProtocol::HTTP_2) {
+    return;
+  }
+  const auto limit = std::max<uint64_t>(maxConcurrentIncomingStreams_, 1);
+  if (transactions_.size() < kRetainedTransactionDrainMultiplier * limit) {
+    return;
+  }
+  if (!draining_) {
+    codec_.enableDoubleGoawayDrain();
+    drain();
+    if (sessionStats_) {
+      sessionStats_->recordRetainedTransactionLimitDrainStarted();
+    }
+  }
+  if (transactions_.size() >= kRetainedTransactionHardLimitMultiplier * limit &&
+      codec_.generateImmediateGoaway(writeBuf_) > 0) {
+    if (sessionStats_) {
+      sessionStats_->recordRetainedTransactionLimitForcedGoaway();
+    }
+    scheduleWrite();
+  }
 }
 
 void HTTPSession::incrementOutgoingStreams(HTTPTransaction* txn) {

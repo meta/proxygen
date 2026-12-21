@@ -56,6 +56,10 @@ class HTTPSessionStats : public TTLBAStats {
   }
   virtual void recordReadPerLoopLimitExceeded() noexcept {
   }
+  virtual void recordRetainedTransactionLimitDrainStarted() noexcept {
+  }
+  virtual void recordRetainedTransactionLimitForcedGoaway() noexcept {
+  }
 };
 
 } // namespace proxygen
