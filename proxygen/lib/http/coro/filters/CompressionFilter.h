@@ -16,14 +16,14 @@ using FilterParams = proxygen::CompressionFilterUtils::FilterParams;
 }
 
 namespace proxygen::coro {
-class CompressionFilter : public HTTPSourceFilter {
+class CompressionFilter : public HTTPSourceFilterWithCachedStreamID {
  public:
   [[nodiscard]] std::string_view getFilterName() const noexcept override {
     return "Compression";
   }
   CompressionFilter(HTTPSource* source,
                     std::shared_ptr<folly::Optional<FilterParams>> params)
-      : HTTPSourceFilter(source), params_(std::move(params)) {
+      : HTTPSourceFilterWithCachedStreamID(source), params_(std::move(params)) {
     CHECK(params_);
   }
 
@@ -32,10 +32,16 @@ class CompressionFilter : public HTTPSourceFilter {
   folly::coro::Task<HTTPBodyEvent> readBodyEvent(
       uint32_t max = std::numeric_limits<uint32_t>::max()) override;
 
+  void stopReading(folly::Optional<const HTTPErrorCode> error =
+                       folly::none) noexcept override;
+
  private:
+  HTTPBodyEvent takeOutput(uint32_t max);
+
   std::shared_ptr<folly::Optional<FilterParams>> params_;
   std::unique_ptr<proxygen::StreamCompressor> compressor_{nullptr};
   bool skipCompression_{false};
   folly::Optional<proxygen::coro::HTTPBodyEvent> pendingBodyEvent_{folly::none};
+  folly::Optional<HTTPBodyEvent> pendingOutput_;
 };
 } // namespace proxygen::coro

@@ -172,6 +172,9 @@ ParseResult HQStreamCodec::parseHeaders(Cursor& cursor,
     // block -- think info status. This behavior mirrors HTTP2Codec at present.
     callback_->onMessageBegin(streamId_, nullptr);
   }
+  if (ingressStopped_) {
+    return res;
+  }
   decodeInfo_.init(transportDirection_ == TransportDirection::DOWNSTREAM,
                    parsingTrailers_,
                    /*validate=*/true,
@@ -205,6 +208,9 @@ ParseResult HQStreamCodec::parsePushPromise(Cursor& cursor,
   if (callback_) {
     callback_->onPushMessageBegin(outPushId, streamId_, nullptr);
   }
+  if (ingressStopped_) {
+    return res;
+  }
 
   decodeInfo_.init(true /* isReq */,
                    false /* isRequestTrailers */,
@@ -235,6 +241,7 @@ void HQStreamCodec::onHeader(const HPACKHeaderName& name,
 
 void HQStreamCodec::onHeadersComplete(HTTPHeaderSize decodedSize,
                                       bool acknowledge) {
+  DestructorGuard guard(this);
   CHECK(parserPaused_);
   decodeInfo_.onHeadersComplete(decodedSize);
   auto resumeParser = folly::makeGuard([this] { setParserPaused(false); });
@@ -303,6 +310,7 @@ void HQStreamCodec::onHeadersComplete(HTTPHeaderSize decodedSize,
 }
 
 void HQStreamCodec::onDecodeError(HPACK::DecodeError decodeError) {
+  DestructorGuard guard(this);
   // the parser may be paused, but this codec is dead.
   CHECK(parserPaused_);
   decodeInfo_.decodeError = decodeError;

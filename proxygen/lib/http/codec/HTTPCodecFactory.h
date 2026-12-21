@@ -28,6 +28,7 @@ class HTTPCodecFactory {
 
   struct HTTP2CodecConfig {
     const HeaderIndexingStrategy* headerIndexingStrategy{nullptr};
+    bool rejectRepeatedSettings{false};
   };
 
   struct CodecConfig {

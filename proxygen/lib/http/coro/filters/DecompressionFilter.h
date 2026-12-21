@@ -11,6 +11,7 @@
 #include "proxygen/lib/http/coro/HTTPSourceFilter.h"
 #include "proxygen/lib/http/coro/filters/MutateFilter.h"
 #include <proxygen/lib/utils/CompressionFilterUtils.h>
+#include <proxygen/lib/utils/StreamDecompressor.h>
 
 namespace proxygen::coro {
 
@@ -33,7 +34,7 @@ class DecompressionEgressFilter : public MutateFilter {
  * "content-encoding" header, if supported. If the "content-encoding"
  * value isn't supported, we passthru the header & body events unmodified.
  */
-class DecompressionIngressFilter : public HTTPSourceFilter {
+class DecompressionIngressFilter : public HTTPSourceFilterWithCachedStreamID {
  public:
   class StatsCallback {
    public:
@@ -45,13 +46,17 @@ class DecompressionIngressFilter : public HTTPSourceFilter {
 
   DecompressionIngressFilter(HTTPSource* source = nullptr,
                              std::shared_ptr<StatsCallback> statsCb = nullptr)
-      : HTTPSourceFilter(source), statsCallback_(std::move(statsCb)) {
+      : HTTPSourceFilterWithCachedStreamID(source),
+        statsCallback_(std::move(statsCb)) {
   }
 
   folly::coro::Task<HTTPHeaderEvent> readHeaderEvent() override;
 
   folly::coro::Task<HTTPBodyEvent> readBodyEvent(
       uint32_t max = std::numeric_limits<uint32_t>::max()) override;
+
+  void stopReading(folly::Optional<const HTTPErrorCode> error =
+                       folly::none) noexcept override;
 
   // Matches the non-coro DecompressionFilter's name.
   [[nodiscard]] std::string_view getFilterName() const noexcept override {
@@ -64,7 +69,12 @@ class DecompressionIngressFilter : public HTTPSourceFilter {
   void initializeWithHTTPMessage(HTTPMessage& msg);
 
  private:
-  std::unique_ptr<proxygen::decompression::StreamDecompressor> decompressor_;
+  std::unique_ptr<decompression::BoundedStreamDecompressor> decompressor_;
+  decompression::BoundedStreamDecompressor::Status decompressorStatus_{
+      decompression::BoundedStreamDecompressor::Status::NEEDS_INPUT};
+  std::unique_ptr<folly::IOBuf> compressedInput_;
+  std::vector<HTTPByteEventRegistration> pendingRegistrations_;
+  bool upstreamEOM_{false};
   std::shared_ptr<StatsCallback> statsCallback_;
 };
 

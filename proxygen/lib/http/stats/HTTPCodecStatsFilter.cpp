@@ -85,6 +85,20 @@ void HTTPCodecStatsFilter::onWindowUpdate(StreamID stream, uint32_t amount) {
 
 void HTTPCodecStatsFilter::onSettings(const SettingsList& settings) {
   counters_->recordIngressSettings();
+  if (isHTTP2()) {
+    HTTP2SettingsRepetitions repetitions;
+    for (const auto& setting : settings) {
+      for (size_t i = 0; i < repetitions.kSettings.size(); ++i) {
+        if (setting.id == repetitions.kSettings[i].first) {
+          if (repetitions.counts[i] < 5) {
+            ++repetitions.counts[i];
+          }
+          break;
+        }
+      }
+    }
+    counters_->recordIngressSettingsFrame(repetitions);
+  }
   callback_->onSettings(settings);
 }
 

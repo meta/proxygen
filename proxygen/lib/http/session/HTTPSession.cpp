@@ -1435,6 +1435,14 @@ void HTTPSession::decrementTransactionCount(HTTPTransaction* txn,
       outgoingStreams_--;
     }
   } else {
+    if (codec_.getProtocol() == CodecProtocol::HTTP_2 &&
+        txn->isRemoteInitiated()) {
+      ingressEOM |= txn->isIngressEOMSeen();
+      egressEOM |= txn->isEgressComplete();
+      if (!ingressEOM || !egressEOM) {
+        return;
+      }
+    }
     if (egressEOM && txn->testAndClearIsCountedTowardsStreamLimit()) {
       DCHECK_NE(incomingStreams_, 0u);
       incomingStreams_--;

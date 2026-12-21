@@ -84,6 +84,16 @@ TLHTTPCodecStats::TLHTTPCodecStats(
   // send responses; upstream sessions only send requests and never push.
   const bool downstream = direction == TransportDirection::DOWNSTREAM;
   const bool upstream = direction == TransportDirection::UPSTREAM;
+  if (!protocol || isHTTP2CodecProtocol(*protocol)) {
+    ingressSettingsFrames_.emplace(prefix + "_ingress_settings_non_ack_frames",
+                                   SUM);
+    for (size_t i = 0; i < HTTP2SettingsRepetitions::kSettings.size(); ++i) {
+      const auto name = prefix + "_ingress_settings_" +
+                        HTTP2SettingsRepetitions::kSettings[i].second;
+      ingressSettingsRepeatedGt1_[i].emplace(name + "_repeated_gt1", SUM);
+      ingressSettingsRepeatedGt4_[i].emplace(name + "_repeated_gt4", SUM);
+    }
+  }
   if (!downstream) {
     ingressSynReply_.emplace(prefix + "_ingress_syn_reply", SUM, RATE);
     ingressPushPromise_.emplace(prefix + "_ingress_push_promise", SUM, RATE);
@@ -158,6 +168,23 @@ void TLHTTPCodecStats::recordIngressRst(ErrorCode statusCode) {
 }
 void TLHTTPCodecStats::recordIngressSettings() {
   ingressSettings_.add(1);
+}
+void TLHTTPCodecStats::recordIngressSettingsFrame(
+    const HTTP2SettingsRepetitions& repetitions) {
+  addOrLogSkipped(
+      ingressSettingsFrames_, prefix_, "ingress_settings_non_ack_frames");
+  for (size_t i = 0; i < repetitions.counts.size(); ++i) {
+    if (repetitions.counts[i] > 1) {
+      addOrLogSkipped(ingressSettingsRepeatedGt1_[i],
+                      prefix_,
+                      "ingress_settings_repeated_gt1");
+    }
+    if (repetitions.counts[i] > 4) {
+      addOrLogSkipped(ingressSettingsRepeatedGt4_[i],
+                      prefix_,
+                      "ingress_settings_repeated_gt4");
+    }
+  }
 }
 void TLHTTPCodecStats::recordIngressPingRequest() {
   addOrLogSkipped(ingressPingRequest_, prefix_, "ingress_ping_request");

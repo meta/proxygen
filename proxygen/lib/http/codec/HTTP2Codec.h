@@ -173,6 +173,11 @@ class HTTP2Codec
     debugLevel_ = debugLevel;
   }
 
+  // Opt-in limit of four occurrences per recognized ID in each SETTINGS frame.
+  void setRejectRepeatedSettings(bool reject) {
+    rejectRepeatedSettings_ = reject;
+  }
+
  private:
   size_t splitCompressed(size_t compressed,
                          uint32_t remainingFrameSize,
@@ -332,6 +337,7 @@ class HTTP2Codec
   bool validateHeaders_{true};
   // Default false for now to match existing behavior
   bool strictValidation_{false};
+  bool rejectRepeatedSettings_{false};
   static constexpr uint8_t kMaxContinuationFramesPerHeaderBlock{100};
   uint8_t continuationFramesLeftInHeaderBlock_{
       kMaxContinuationFramesPerHeaderBlock};

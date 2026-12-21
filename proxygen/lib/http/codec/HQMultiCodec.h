@@ -84,13 +84,14 @@ class HQMultiCodec : public HQControlCodec {
     }
     auto res =
         codecs_.emplace(streamId,
-                        std::make_unique<HQStreamCodec>(streamId,
-                                                        transportDirection_,
-                                                        qpackCodec_,
-                                                        qpackEncoderWriteBuf_,
-                                                        qpackDecoderWriteBuf_,
-                                                        qpackEncoderMaxDataFn_,
-                                                        settings_));
+                        folly::makeDelayedDestructionUniquePtr<HQStreamCodec>(
+                            streamId,
+                            transportDirection_,
+                            qpackCodec_,
+                            qpackEncoderWriteBuf_,
+                            qpackDecoderWriteBuf_,
+                            qpackEncoderMaxDataFn_,
+                            settings_));
     auto& codec = res.first->second;
     codec->setCallback(callback_);
     codec->setStrictValidation(strictValidation_);
@@ -98,8 +99,15 @@ class HQMultiCodec : public HQControlCodec {
     return *codec;
   }
 
+  // This can run from inside one of the codec's callbacks. The codec is freed
+  // when that call returns.
   void removeCodec(StreamID streamId) {
-    codecs_.erase(streamId);
+    auto it = codecs_.find(streamId);
+    if (it == codecs_.end()) {
+      return;
+    }
+    it->second->stopIngress();
+    codecs_.erase(it);
   }
 
   void setResumeHook(StreamID streamId,
@@ -295,7 +303,8 @@ class HQMultiCodec : public HQControlCodec {
       {SettingsId::_HQ_QPACK_BLOCKED_STREAMS,
        hq::kDefaultEgressQpackBlockedStream}};
   mutable StreamID currentStream_{HTTPCodec::MaxStreamID};
-  folly::F14FastMap<StreamID, std::unique_ptr<HQStreamCodec>> codecs_;
+  folly::F14FastMap<StreamID, folly::DelayedDestructionUniquePtr<HQStreamCodec>>
+      codecs_;
   QPACKCodec qpackCodec_;
   folly::IOBufQueue qpackEncoderWriteBuf_{
       folly::IOBufQueue::cacheChainLength()};

@@ -8,14 +8,46 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <folly/Optional.h>
 #include <proxygen/lib/http/codec/CodecProtocol.h>
 #include <proxygen/lib/http/codec/ErrorCode.h>
+#include <proxygen/lib/http/codec/SettingsId.h>
 #include <proxygen/lib/http/codec/TransportDirection.h>
 #include <proxygen/lib/stats/StatsWrapper.h>
 #include <string>
+#include <utility>
 
 namespace proxygen {
+
+struct HTTP2SettingsRepetitions {
+  inline static constexpr std::array<std::pair<SettingsId, const char*>, 14>
+      kSettings{{
+          {SettingsId::HEADER_TABLE_SIZE, "header_table_size"},
+          {SettingsId::ENABLE_PUSH, "enable_push"},
+          {SettingsId::MAX_CONCURRENT_STREAMS, "max_concurrent_streams"},
+          {SettingsId::INITIAL_WINDOW_SIZE, "initial_window_size"},
+          {SettingsId::MAX_FRAME_SIZE, "max_frame_size"},
+          {SettingsId::MAX_HEADER_LIST_SIZE, "max_header_list_size"},
+          {SettingsId::ENABLE_CONNECT_PROTOCOL, "enable_connect_protocol"},
+          {SettingsId::WT_ENABLED, "wt_enabled"},
+          {SettingsId::WT_INITIAL_MAX_DATA, "wt_initial_max_data"},
+          {SettingsId::WT_INITIAL_MAX_STREAM_DATA_UNI,
+           "wt_initial_max_stream_data_uni"},
+          {SettingsId::WT_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
+           "wt_initial_max_stream_data_bidi_local"},
+          {SettingsId::WT_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
+           "wt_initial_max_stream_data_bidi_remote"},
+          {SettingsId::WT_INITIAL_MAX_STREAMS_UNI,
+           "wt_initial_max_streams_uni"},
+          {SettingsId::WT_INITIAL_MAX_STREAMS_BIDI,
+           "wt_initial_max_streams_bidi"},
+      }};
+
+  // Counts saturate at five and use the fixed order in kSettings.
+  std::array<uint8_t, kSettings.size()> counts{};
+};
 
 /**
  * A stats interface for tracking HTTP events, primarily those on parallel
@@ -33,6 +65,8 @@ class HTTPCodecStats {
   virtual void recordIngressData() = 0;
   virtual void recordIngressRst(ErrorCode statusCode) = 0;
   virtual void recordIngressSettings() = 0;
+  virtual void recordIngressSettingsFrame(const HTTP2SettingsRepetitions&) {
+  }
   virtual void recordIngressPingRequest() = 0;
   virtual void recordIngressPingReply() = 0;
   virtual void recordIngressGoaway(ErrorCode statusCode) = 0;
@@ -77,6 +111,8 @@ class TLHTTPCodecStats : public HTTPCodecStats {
   void recordIngressData() override;
   void recordIngressRst(ErrorCode statusCode) override;
   void recordIngressSettings() override;
+  void recordIngressSettingsFrame(
+      const HTTP2SettingsRepetitions& repetitions) override;
   void recordIngressPingRequest() override;
   void recordIngressPingReply() override;
   void recordIngressGoaway(ErrorCode statusCode) override;
@@ -107,6 +143,12 @@ class TLHTTPCodecStats : public HTTPCodecStats {
   folly::Optional<StatsWrapper::TLTimeseries> ingressRst_;
   std::vector<folly::Optional<StatsWrapper::TLTimeseries>> ingressRstStatus_;
   StatsWrapper::TLTimeseries ingressSettings_;
+  folly::Optional<StatsWrapper::TLTimeseries> ingressSettingsFrames_;
+  using SettingsCounters =
+      std::array<folly::Optional<StatsWrapper::TLTimeseries>,
+                 HTTP2SettingsRepetitions::kSettings.size()>;
+  SettingsCounters ingressSettingsRepeatedGt1_;
+  SettingsCounters ingressSettingsRepeatedGt4_;
   folly::Optional<StatsWrapper::TLTimeseries> ingressPingRequest_;
   folly::Optional<StatsWrapper::TLTimeseries> ingressPingReply_;
   StatsWrapper::TLTimeseries ingressGoaway_;

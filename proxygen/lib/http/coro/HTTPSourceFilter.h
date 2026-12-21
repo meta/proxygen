@@ -41,11 +41,15 @@ class HTTPSourceFilter : public HTTPSource {
 
   // Don't call this while awaiting!
   HTTPSource* release() {
-    return std::exchange(source_, nullptr);
+    auto* source = std::exchange(source_, nullptr);
+    onSourceChanged();
+    return source;
   }
 
   void setSource(HTTPSource* source) {
-    if (auto* prevSource = std::exchange(source_, source)) {
+    auto* prevSource = std::exchange(source_, source);
+    onSourceChanged();
+    if (prevSource) {
       prevSource->stopReading();
     }
   }
@@ -67,16 +71,19 @@ class HTTPSourceFilter : public HTTPSource {
 
   [[nodiscard]] folly::Optional<uint64_t> getStreamID()
       const noexcept override {
-    XCHECK(source_);
-    return source_->getStreamID();
+    return source_ ? source_->getStreamID() : folly::none;
   }
 
   void setReadTimeout(std::chrono::milliseconds timeout) noexcept override {
-    XCHECK(source_);
-    source_->setReadTimeout(timeout);
+    if (source_) {
+      source_->setReadTimeout(timeout);
+    }
   }
 
  protected:
+  virtual void onSourceChanged() noexcept {
+  }
+
   folly::coro::Task<HTTPHeaderEvent> readHeaderEventImpl(
       bool deleteOnDone = false);
 
@@ -86,5 +93,29 @@ class HTTPSourceFilter : public HTTPSource {
 
  private:
   HTTPSource* source_{nullptr};
+};
+
+// For filters that retain output after the upstream source completes.
+class HTTPSourceFilterWithCachedStreamID : public HTTPSourceFilter {
+ public:
+  using HTTPSourceFilter::HTTPSourceFilter;
+
+  [[nodiscard]] folly::Optional<uint64_t> getStreamID()
+      const noexcept override {
+    return readable() ? HTTPSourceFilter::getStreamID() : streamID_;
+  }
+
+ protected:
+  // Call before a read that can consume the source while retaining output.
+  void captureStreamID() noexcept {
+    streamID_ = HTTPSourceFilter::getStreamID();
+  }
+
+  void onSourceChanged() noexcept override {
+    streamID_.reset();
+  }
+
+ private:
+  folly::Optional<uint64_t> streamID_;
 };
 } // namespace proxygen::coro

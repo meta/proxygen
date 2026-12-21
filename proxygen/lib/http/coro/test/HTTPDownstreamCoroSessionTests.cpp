@@ -8,12 +8,16 @@
 
 #include "proxygen/lib/http/coro/HTTPFixedSource.h"
 #include "proxygen/lib/http/coro/HTTPStreamSourceHolder.h"
+#include "proxygen/lib/http/coro/filters/DecompressionFilter.h"
 #include "proxygen/lib/http/coro/test/HTTPCoroSessionTests.h"
 #include "proxygen/lib/http/coro/test/HTTPTestSources.h"
 #include "proxygen/lib/http/coro/test/Mocks.h"
 #include "proxygen/lib/http/coro/util/test/TestHelpers.h"
+#include <proxygen/lib/http/codec/HTTP1xCodec.h>
 #include <proxygen/lib/http/coro/util/CoroWtSession.h>
 #include <proxygen/lib/http/session/test/MockHTTPSessionStats.h>
+#include <proxygen/lib/http/stats/HTTPCodecStats.h>
+#include <proxygen/lib/http/stats/HTTPCodecStatsFilter.h>
 #include <proxygen/lib/http/webtransport/test/Mocks.h>
 
 #include "folly/coro/GmockHelpers.h"
@@ -2561,6 +2565,37 @@ TEST_P(HTTPDownstreamSessionTest, SimplePost) {
   parseOutput();
 }
 
+TEST_P(HTTPDownstreamSessionTest, MalformedCompressedNonEOMRequest) {
+  auto request = getChunkedPostRequest();
+  request.getHeaders().set(HTTP_HEADER_CONTENT_ENCODING, "gzip");
+  auto id = sendRequestHeader(std::move(request));
+  sendBody(id, folly::IOBuf::copyBuffer("not compressed"), false);
+  transport_->addReadEvent(id, writeBuf_.move(), false);
+
+  bool observedError = false;
+  auto handler = addSimpleStrictHandler(
+      [this, &observedError](folly::EventBase *,
+                             HTTPSessionContextPtr,
+                             HTTPSourceHolder requestSource)
+          -> folly::coro::Task<HTTPSourceHolder> {
+        auto *filter = new DecompressionIngressFilter(requestSource.release());
+        filter->setHeapAllocated();
+        HTTPSourceHolder decoded(filter);
+        co_await expectRequest(decoded, HTTPMethod::POST, "/", false);
+        co_await expectBodyError(decoded, HTTPErrorCode::INTERNAL_ERROR);
+        EXPECT_FALSE(decoded.readable());
+        observedError = true;
+        co_return HTTPFixedSource::makeFixedResponse(
+            400, "invalid compressed request");
+      });
+
+  evb_.loop();
+  EXPECT_TRUE(observedError);
+  EXPECT_FALSE(transportState_.closedWithReset);
+  expectResponse(id, 400);
+  parseOutput();
+}
+
 TEST_P(HTTPDownstreamSessionTest,
        HandlerGracefullyTerminateIngressFixedResponse) {
   auto id = sendRequest("/", makeBuf(2000), false);
@@ -2958,6 +2993,30 @@ TEST_P(H2DownstreamSessionTest, StreamsFull) {
   evb_.loop();
 }
 
+TEST_P(H2DownstreamSessionTest, AcceptedSettingsMeasurement) {
+  struct SettingsStats : TLHTTPCodecStats {
+    SettingsStats() : TLHTTPCodecStats("coro_settings_measurement") {
+    }
+    void recordIngressSettingsFrame(
+        const HTTP2SettingsRepetitions &repetitions) override {
+      frames.push_back(repetitions);
+    }
+    std::vector<HTTP2SettingsRepetitions> frames;
+  } stats;
+  session_->addCodecFilter<HTTPCodecStatsFilter>(&stats, CodecProtocol::HTTP_2);
+  http2::writeSettings(writeBuf_,
+                       {{SettingsId::INITIAL_WINDOW_SIZE, 100},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 200},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 300},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 400},
+                        {SettingsId::INITIAL_WINDOW_SIZE, 500}});
+  clientCodec_->generateSettingsAck(writeBuf_);
+  transport_->addReadEvent(writeBuf_.move(), true);
+  evb_.loop();
+  ASSERT_EQ(stats.frames.size(), 2);
+  EXPECT_EQ(stats.frames.back().counts[3], 5);
+}
+
 // Flow control tests -- H2 only, H1 doesn't support flow control
 // H3 does f/c in the transport
 TEST_P(H2DownstreamSessionTest, EgressStreamFlowControl) {
@@ -3043,6 +3102,51 @@ TEST_P(H2DownstreamSessionTest, IngressStreamLimitExceeded) {
 
   evb_.loop();
   expectStreamAbort(id, ErrorCode::REFUSED_STREAM);
+  parseOutput();
+}
+
+TEST_P(H2DownstreamSessionTest, SameReadContinuationRespectsStreamLimit) {
+  session_->setSetting(SettingsId::MAX_CONCURRENT_STREAMS, 1);
+  const auto accepted = sendRequestHeader(getGetRequest("/accepted"), true);
+  folly::coro::Baton finishResponse;
+  uint32_t handlerCalls = 0;
+  auto handler =
+      addSimpleStrictHandler([&](folly::EventBase *,
+                                 HTTPSessionContextPtr,
+                                 HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        ++handlerCalls;
+        EXPECT_EQ(
+            co_await expectRequest(requestSource, HTTPMethod::GET, "/accepted"),
+            accepted);
+        co_await finishResponse;
+        co_return HTTPFixedSource::makeFixedResponse(200, makeBuf(100));
+      });
+
+  const auto refused = clientCodec_->createStream();
+  EXPECT_CALL(
+      callbacks_,
+      onGenerateFrameHeader(refused, uint8_t(http2::FrameType::HEADERS), _, _));
+  EXPECT_CALL(callbacks_,
+              onGenerateFrameHeader(
+                  refused, uint8_t(http2::FrameType::CONTINUATION), _, _));
+  clientCodec_->generateHeader(
+      writeBuf_, refused, getBigGetRequest("/refused"), true);
+  EXPECT_CALL(lifecycleObs_, onRead(_, _, _)).Times(1);
+  transport_->addReadEvent(writeBuf_.move(), false);
+  do {
+    evb_.loopOnce(EVLOOP_NONBLOCK);
+  } while (evb_.getNumLoopCallbacks() > 0);
+
+  EXPECT_EQ(handlerCalls, 1);
+  EXPECT_EQ(session_->numIncomingStreams(), 1);
+  expectStreamAbort(refused, ErrorCode::REFUSED_STREAM);
+  parseOutput();
+
+  finishResponse.post();
+  transport_->addReadEvent(nullptr, true);
+  evb_.loop();
+  expectResponse(accepted, 200);
   parseOutput();
 }
 
@@ -3852,6 +3956,169 @@ TEST_P(H1DownstreamSessionTest, CodecHTTPError) {
   parseOutput();
 }
 
+TEST_P(H1DownstreamSessionTest, LeadingBlankLinesOverflow) {
+  std::string preamble;
+  for (size_t i = 0; i < 41'000; ++i) {
+    preamble += "\r\n";
+  }
+  EXPECT_CALL(*handler_, handleRequest(_, _, _)).Times(0);
+  EXPECT_CALL(lifecycleObs_, onDestroy(_)).Times(1);
+  transport_->addReadEvent(folly::IOBuf::copyBuffer(preamble), false);
+  for (size_t i = 0; i < 5; ++i) {
+    evb_.loopOnce(EVLOOP_NONBLOCK);
+  }
+  EXPECT_TRUE(transportState_.closedWithReset);
+  EXPECT_TRUE(transportState_.writesClosed);
+  EXPECT_TRUE(transportState_.writeEvents.empty());
+  expectedError_ = TransportErrorCode::NETWORK_ERROR;
+}
+
+TEST_P(H1DownstreamSessionTest, LeadingBlankLinesOverflowFragmented) {
+  EXPECT_CALL(*handler_, handleRequest(_, _, _)).Times(0);
+  EXPECT_CALL(lifecycleObs_, onDestroy(_)).Times(1);
+  transport_->addReadEvent(
+      folly::IOBuf::copyBuffer(std::string(80 * 1024 - 2, '\n')), false);
+  for (size_t i = 0; i < 5; ++i) {
+    evb_.loopOnce(EVLOOP_NONBLOCK);
+  }
+  EXPECT_FALSE(transportState_.writesClosed);
+  transport_->addReadEvent(folly::IOBuf::copyBuffer("\r\n"), false);
+  for (size_t i = 0; i < 5; ++i) {
+    evb_.loopOnce(EVLOOP_NONBLOCK);
+  }
+  EXPECT_FALSE(transportState_.writesClosed);
+  transport_->addReadEvent(folly::IOBuf::copyBuffer("\r\n"), false);
+  for (size_t i = 0; i < 5; ++i) {
+    evb_.loopOnce(EVLOOP_NONBLOCK);
+  }
+  EXPECT_TRUE(transportState_.closedWithReset);
+  EXPECT_TRUE(transportState_.writeEvents.empty());
+  expectedError_ = TransportErrorCode::NETWORK_ERROR;
+}
+
+TEST_P(H1DownstreamSessionTest,
+       LeadingBlankLinesOverflowObserverDropsConnection) {
+  EXPECT_CALL(*handler_, handleRequest(_, _, _)).Times(0);
+  EXPECT_CALL(lifecycleObs_, onIngressError(_, kErrorMessage))
+      .WillOnce(
+          Invoke([this](const auto &, auto) { session_->dropConnection(); }));
+  EXPECT_CALL(lifecycleObs_, onDestroy(_)).Times(1);
+  transport_->addReadEvent(folly::IOBuf::copyBuffer(std::string(82'000, '\n')),
+                           true);
+  for (size_t i = 0; i < 5; ++i) {
+    evb_.loopOnce(EVLOOP_NONBLOCK);
+  }
+  EXPECT_TRUE(transportState_.closedWithReset);
+  EXPECT_TRUE(transportState_.writeEvents.empty());
+  expectedError_ = TransportErrorCode::NETWORK_ERROR;
+}
+
+TEST_P(H1DownstreamSessionTest, LeadingBlankLinesBelowLimit) {
+  transport_->addReadEvent(
+      folly::IOBuf::copyBuffer(std::string(40 * 1024, '\n')), false);
+  auto handler =
+      addSimpleStrictHandler([this](folly::EventBase *,
+                                    HTTPSessionContextPtr,
+                                    HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        co_return HTTPFixedSource::makeFixedResponse(200);
+      });
+  auto id = sendRequest("/", nullptr, true, true);
+  evb_.loop();
+  expectResponse(id, 200, nullptr, false);
+  parseOutput();
+  EXPECT_TRUE(transportState_.writesClosed);
+  EXPECT_FALSE(transportState_.closedWithReset);
+}
+
+TEST_P(H1DownstreamSessionTest, OversizedRequestHeader) {
+  auto handler =
+      addSimpleStrictHandler([](folly::EventBase *,
+                                HTTPSessionContextPtr,
+                                HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectHeaderError(requestSource,
+                                   HTTPErrorCode::HEADER_PARSE_ERROR);
+        co_return HTTPFixedSource::makeFixedResponse(400);
+      });
+  std::string request = "GET / HTTP/1.1\r\nHost: test\r\nx-long-header: ";
+  request.append(82'000, 'x');
+  transport_->addReadEvent(folly::IOBuf::copyBuffer(request), false);
+  evb_.loop();
+  expectResponse(1, 400, nullptr, false);
+  parseOutput();
+}
+
+TEST_P(H1DownstreamSessionTest, LeadingBlankLinesOverflowIsConnectionLocal) {
+  auto healthyHandler = std::make_shared<MockHTTPHandler>();
+  EXPECT_CALL(*healthyHandler, handleRequest(_, _, _))
+      .Times(2)
+      .WillRepeatedly(folly::coro::gmock_helpers::CoInvoke(
+          [](folly::EventBase *,
+             HTTPSessionContextPtr,
+             HTTPSourceHolder requestSource)
+              -> folly::coro::Task<HTTPSourceHolder> {
+            auto headers = co_await requestSource.readHeaderEvent();
+            EXPECT_EQ(headers.headers->getPathAsStringPiece(), "/healthy");
+            EXPECT_TRUE(headers.eom);
+            co_return HTTPFixedSource::makeFixedResponse(200);
+          }));
+  auto makeHealthySession = [&](TestCoroTransport::State &state) {
+    auto transport = std::make_unique<TestUniplexTransport>(&evb_, &state);
+    auto *transportPtr = transport.get();
+    auto *session =
+        HTTPCoroSession::makeDownstreamCoroSession(
+            std::move(transport),
+            healthyHandler,
+            std::make_unique<HTTP1xCodec>(TransportDirection::DOWNSTREAM),
+            wangle::TransportInfo())
+            .get();
+    evb_.runInEventBaseThreadAlwaysEnqueue(
+        [session] { session->run().startInlineUnsafe(); });
+    return transportPtr;
+  };
+  TestCoroTransport::State existingState, newState;
+  auto *existingTransport = makeHealthySession(existingState);
+  EXPECT_CALL(*handler_, handleRequest(_, _, _)).Times(0);
+  transport_->addReadEvent(folly::IOBuf::copyBuffer(std::string(82'000, '\n')),
+                           false);
+  for (size_t i = 0; i < 5; ++i) {
+    evb_.loopOnce(EVLOOP_NONBLOCK);
+  }
+  EXPECT_TRUE(transportState_.closedWithReset);
+  EXPECT_FALSE(existingState.writesClosed);
+  auto *newTransport = makeHealthySession(newState);
+  for (auto *transport : {existingTransport, newTransport}) {
+    transport->addReadEvent(
+        folly::IOBuf::copyBuffer(
+            "GET /healthy HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"),
+        false);
+  }
+  evb_.loop();
+  for (auto *state : {&existingState, &newState}) {
+    EXPECT_TRUE(state->writesClosed);
+    EXPECT_FALSE(state->closedWithReset);
+    HTTP1xCodec client(TransportDirection::UPSTREAM);
+    NiceMock<MockHTTPCodecCallback> callbacks;
+    client.setCallback(&callbacks);
+    folly::IOBufQueue request;
+    auto id = client.createStream();
+    client.generateHeader(request, id, getGetRequest("/healthy"), true);
+    EXPECT_CALL(callbacks, onHeadersComplete(id, _))
+        .WillOnce(Invoke([](auto, auto response) {
+          EXPECT_EQ(response->getStatusCode(), 200);
+        }));
+    EXPECT_CALL(callbacks, onMessageComplete(id, _)).Times(1);
+    for (auto &event : state->writeEvents) {
+      auto response = event.move();
+      client.onIngress(*response);
+    }
+    client.onIngressEOF();
+  }
+  expectedError_ = TransportErrorCode::NETWORK_ERROR;
+}
+
 // The message the codec recovered before rejecting the request has to reach
 // the handler, otherwise the rejection cannot be attributed to anything.
 TEST_P(H1DownstreamSessionTest, CodecHTTPErrorCarriesPartialMessage) {
@@ -4115,6 +4382,47 @@ TEST_P(HQDownstreamSessionTest, CreateControlStreamFail) {
   loopN(4);
   EXPECT_EQ(HTTP3::ErrorCode(*muxTransport.socketDriver_.getConnErrorCode()),
             HTTP3::ErrorCode::HTTP_STREAM_CREATION_ERROR);
+}
+
+TEST_P(HQDownstreamSessionTest, OversizedHeadersAfterEarlyResponse) {
+  const auto id = sendRequestHeader(getPostRequest(20), false);
+  auto handler =
+      addSimpleStrictHandler([this, id](folly::EventBase *,
+                                        HTTPSessionContextPtr,
+                                        HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::POST, "/", false);
+        muxTransport_->socketDriver_.setStreamFlowControlWindow(id, 0);
+        requestSource.stopReading();
+        co_return HTTPFixedSource::makeFixedResponse(417);
+      });
+  transport_->addReadEvent(id, writeBuf_.move(), false);
+  loopN(5);
+  ASSERT_TRUE(muxTransport_->socketDriver_.streams_[id].writeBuf.empty());
+
+  // HEADERS declaring 131073 bytes, without a payload.
+  std::array<uint8_t, 5> oversized{0x01, 0x80, 0x02, 0x00, 0x01};
+  transport_->addReadEvent(
+      id, folly::IOBuf::copyBuffer(oversized.data(), oversized.size()), false);
+  loopN(3);
+  EXPECT_EQ(muxTransport_->socketDriver_.streams_[id].error,
+            HTTP3::ErrorCode::HTTP_QPACK_DECOMPRESSION_FAILED);
+  ASSERT_TRUE(muxTransport_->getSocket()->good());
+
+  auto nextHandler =
+      addSimpleStrictHandler([this](folly::EventBase *,
+                                    HTTPSessionContextPtr,
+                                    HTTPSourceHolder requestSource)
+                                 -> folly::coro::Task<HTTPSourceHolder> {
+        co_await expectRequest(requestSource, HTTPMethod::GET, "/");
+        co_return HTTPFixedSource::makeFixedResponse(200);
+      });
+  const auto nextID = sendRequest("/");
+  loopN(5);
+  expectResponse(nextID, 200, nullptr, false);
+  parseOutput();
+  session_->initiateDrain();
+  evb_.loop();
 }
 
 TEST_P(HQDownstreamSessionTest, StopSending) {

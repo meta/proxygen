@@ -1276,8 +1276,7 @@ void HTTPCoroSession::onError(HTTPCodec::StreamID streamID,
       connectionError(HTTP3ErrorCode2HTTPErrorCode(error.getHttp3ErrorCode()),
                       error.what());
     } else {
-      // Session errors, only comes from H2/QCodecs, with an error code
-      XLOG(FATAL) << "Session error with no protocol error code sess=" << *this;
+      connectionError(HTTPErrorCode::PROTOCOL_ERROR, error.what());
     }
     return;
   }

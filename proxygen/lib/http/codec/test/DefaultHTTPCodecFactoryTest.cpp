@@ -77,3 +77,36 @@ TEST_P(DefaultHTTPCodecFactoryValidationTest, StrictValidation) {
 INSTANTIATE_TEST_SUITE_P(DefaultHTTPCodecFactoryTest,
                          DefaultHTTPCodecFactoryValidationTest,
                          ::testing::Values(true, false));
+
+TEST_P(DefaultHTTPCodecFactoryValidationTest, RepeatedSettingsPolicy) {
+  for (auto direction :
+       {TransportDirection::UPSTREAM, TransportDirection::DOWNSTREAM}) {
+    for (bool reject : {false, true}) {
+      HTTPCodecFactory::CodecConfig config;
+      config.strictValidation = GetParam();
+      config.h2.rejectRepeatedSettings = reject;
+      DefaultHTTPCodecFactory factory(config);
+      auto codec = factory.getCodec(http2::kProtocolString, direction, true);
+      FakeHTTPCodecCallback callback;
+      codec->setCallback(&callback);
+      folly::IOBufQueue wire{folly::IOBufQueue::cacheChainLength()};
+      if (direction == TransportDirection::DOWNSTREAM) {
+        HTTP2Codec sender(TransportDirection::UPSTREAM);
+        sender.generateConnectionPreface(wire);
+      }
+      http2::writeSettings(
+          wire,
+          std::deque<SettingPair>(5, {SettingsId::INITIAL_WINDOW_SIZE, 100}));
+      auto buf = wire.move();
+      buf->coalesce();
+      codec->onIngress(*buf);
+      EXPECT_EQ(callback.settings, reject ? 0 : 1);
+      EXPECT_EQ(callback.sessionErrors, reject ? 1 : 0);
+      if (reject) {
+        ASSERT_NE(callback.lastParseError, nullptr);
+        EXPECT_EQ(callback.lastParseError->getCodecStatusCode(),
+                  ErrorCode::ENHANCE_YOUR_CALM);
+      }
+    }
+  }
+}
