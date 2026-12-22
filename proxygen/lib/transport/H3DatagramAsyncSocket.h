@@ -52,6 +52,7 @@ class H3DatagramAsyncSocket
     std::chrono::milliseconds connectTimeout_{3000};
     std::shared_ptr<proxygen::HTTPMessage> httpRequest_;
     folly::Optional<std::pair<std::string, std::string>> certAndKey_;
+    std::shared_ptr<fizz::client::FizzClientContext> fizzContext_;
     std::shared_ptr<const fizz::CertificateVerifier> certVerifier_;
     uint16_t maxDatagramSize_{1400};
     std::function<void(H3Capsule&&)> capsuleCallback_;

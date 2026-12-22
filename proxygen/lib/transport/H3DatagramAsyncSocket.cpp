@@ -318,7 +318,9 @@ void H3DatagramAsyncSocket::startClient() {
     auto sock = createQuicSocket(qEvb);
     auto fizzClientContext =
         quic::FizzClientQuicHandshakeContext::Builder()
-            .setFizzClientContext(createFizzClientContext())
+            .setFizzClientContext(options_.fizzContext_
+                                      ? std::move(options_.fizzContext_)
+                                      : createFizzClientContext())
             .setCertificateVerifier(options_.certVerifier_)
             .build();
     auto client = std::make_shared<quic::QuicClientTransport>(
