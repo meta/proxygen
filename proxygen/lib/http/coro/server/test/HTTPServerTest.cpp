@@ -153,7 +153,7 @@ class HTTPServerTests : public TestWithParam<TransportType> {
         // add observer to verify attach callback & onPacketReceived
         EXPECT_CALL(quicSocketObserver_, attached(_)).Times(1);
         // quicSocketObserver_
-        EXPECT_CALL(quicSocketObserver_, packetsReceived(_, _))
+        EXPECT_CALL(quicSocketObserver_, udpPacketsReceived(_, _))
             .Times(AtLeast(1));
         serverConfig_.quicConfig->observers.push_back(&quicSocketObserver_);
 
@@ -227,7 +227,7 @@ class HTTPServerTests : public TestWithParam<TransportType> {
   HTTPServer::Config serverConfig_;
   quic::MockObserver quicSocketObserver_{
       quic::ManagedObserver::EventSetBuilder()
-          .enable(quic::ManagedObserver::Events::packetsReceivedEvents)
+          .enable(quic::ManagedObserver::Events::udpPacketsReceivedEvents)
           .build()};
 };
 
