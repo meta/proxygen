@@ -44,6 +44,10 @@ class MockHTTPTransactionObserver
               onEgressSupplyEvent,
               (HTTPTransactionObserverAccessor*, const TxnEgressSupplyEvent&),
               (noexcept));
+  MOCK_METHOD(void,
+              onTrailersEvent,
+              (HTTPTransactionObserverAccessor*, const TxnTrailersEvent&),
+              (noexcept));
 };
 
 class MockHTTPTransactionObserverAccessor

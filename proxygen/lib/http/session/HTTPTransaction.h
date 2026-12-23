@@ -1848,6 +1848,12 @@ class HTTPTransaction
       folly::Optional<uint64_t> maybeBodyBytes = folly::none,
       folly::Optional<TimePoint> maybeTimestamp = folly::none);
 
+  // Emit trailers event to observers subscribed to `TxnTrailers`.
+  void emitTrailersEvent(
+      const HTTPHeaders& trailers,
+      HTTPTransactionObserverInterface::TxnTrailersEvent::MessageType
+          messageType);
+
   class RateLimitCallback : public folly::HHWheelTimer::Callback {
    public:
     explicit RateLimitCallback(HTTPTransaction& txn) : txn_(txn) {

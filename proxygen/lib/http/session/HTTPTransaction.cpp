@@ -548,6 +548,14 @@ void HTTPTransaction::onIngressTrailers(unique_ptr<HTTPHeaders> trailers) {
   if (!validateIngressStateTransition(IngressSmEvent::onTrailers)) {
     return;
   }
+  if (trailers) {
+    emitTrailersEvent(*trailers,
+                      isDownstream()
+                          ? HTTPTransactionObserverInterface::TxnTrailersEvent::
+                                MessageType::REQUEST
+                          : HTTPTransactionObserverInterface::TxnTrailersEvent::
+                                MessageType::RESPONSE);
+  }
   if (mustQueueIngress()) {
     checkCreateDeferredIngress();
     deferredIngress_->emplace(
@@ -1515,8 +1523,16 @@ size_t HTTPTransaction::sendEOMNow() {
   if (!validateEgressStateTransition(EgressSmEvent::eomFlushed)) {
     return 0;
   }
-  size_t nbytes = transport_.sendEOM(this, trailers_.get());
-  trailers_.reset();
+  const auto trailers = std::move(trailers_);
+  if (trailers) {
+    emitTrailersEvent(*trailers,
+                      isUpstream()
+                          ? HTTPTransactionObserverInterface::TxnTrailersEvent::
+                                MessageType::REQUEST
+                          : HTTPTransactionObserverInterface::TxnTrailersEvent::
+                                MessageType::RESPONSE);
+  }
+  size_t nbytes = transport_.sendEOM(this, trailers.get());
   updateReadTimeout();
   // rst_stream/no_error if downstream egresses eom before ingress eom seen.
   // sendAbort(NO_ERROR) may have set it already.
@@ -2368,6 +2384,28 @@ void HTTPTransaction::emitEgressSupplyEvent(
       HTTPTransactionObserverInterface::Events::TxnEgressSupply>(
       [&event](auto observer, auto observed) {
         observer->onEgressSupplyEvent(observed, event);
+      });
+}
+
+void HTTPTransaction::emitTrailersEvent(
+    const HTTPHeaders& trailers,
+    HTTPTransactionObserverInterface::TxnTrailersEvent::MessageType
+        messageType) {
+  if (!txnObserverContainer_.hasObserversForEvent<
+          HTTPTransactionObserverInterface::Events::TxnTrailers>()) {
+    return;
+  }
+  const auto now = proxygen::SteadyClock::now();
+  const auto event =
+      HTTPTransactionObserverInterface::TxnTrailersEvent::Builder()
+          .setTimestamp(now)
+          .setTrailers(trailers)
+          .setMessageType(messageType)
+          .build();
+  txnObserverContainer_.invokeInterfaceMethod<
+      HTTPTransactionObserverInterface::Events::TxnTrailers>(
+      [&event](auto observer, auto observed) {
+        observer->onTrailersEvent(observed, event);
       });
 }
 

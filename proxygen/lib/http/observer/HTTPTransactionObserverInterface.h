@@ -30,6 +30,7 @@ class HTTPTransactionObserverInterface {
     TxnPriority = 2,
     TxnAbort = 3,
     TxnEgressSupply = 4,
+    TxnTrailers = 5,
   };
 
   struct TxnBytesEvent {
@@ -299,6 +300,49 @@ class HTTPTransactionObserverInterface {
     explicit TxnEgressSupplyEvent(const BuilderFields& builderFields);
   };
 
+  /**
+   * HTTP trailers received on ingress or handed to the transport when flushing
+   * egress EOM. `trailers` is borrowed only for the duration of the callback;
+   * observers must not retain references to it. Note: on egress, non-chunked
+   * HTTP/1.x codecs may omit trailers when generating EOM.
+   */
+  struct TxnTrailersEvent {
+    enum class MessageType : uint8_t {
+      REQUEST,
+      RESPONSE,
+    };
+
+    const proxygen::TimePoint timestamp;
+    const HTTPHeaders& trailers;
+    const MessageType messageType;
+
+    ~TxnTrailersEvent() = default;
+    TxnTrailersEvent(TxnTrailersEvent&&) = delete;
+    TxnTrailersEvent& operator=(const TxnTrailersEvent&) = delete;
+    TxnTrailersEvent& operator=(TxnTrailersEvent&&) = delete;
+    TxnTrailersEvent(const TxnTrailersEvent&) = delete;
+
+    struct BuilderFields {
+      folly::Optional<std::reference_wrapper<const proxygen::TimePoint>>
+          maybeTimestampRef;
+      folly::Optional<std::reference_wrapper<const HTTPHeaders>>
+          maybeTrailersRef;
+      folly::Optional<MessageType> maybeMessageType;
+      explicit BuilderFields() = default;
+    };
+
+    struct Builder : public BuilderFields {
+      Builder&& setTimestamp(const proxygen::TimePoint& timestampIn);
+      Builder&& setTrailers(const HTTPHeaders& trailersIn);
+      Builder&& setMessageType(MessageType messageTypeIn);
+      TxnTrailersEvent build() &&;
+      explicit Builder() = default;
+    };
+
+    // Use builder to construct.
+    explicit TxnTrailersEvent(const BuilderFields& builderFields);
+  };
+
   virtual void onBytesEvent(HTTPTransactionObserverAccessor* /* txn */,
                             const TxnBytesEvent& /* event */) noexcept {
   }
@@ -314,6 +358,10 @@ class HTTPTransactionObserverInterface {
   virtual void onEgressSupplyEvent(
       HTTPTransactionObserverAccessor* /* txn */,
       const TxnEgressSupplyEvent& /* event */) noexcept {
+  }
+
+  virtual void onTrailersEvent(HTTPTransactionObserverAccessor* /* txn */,
+                               const TxnTrailersEvent& /* event */) noexcept {
   }
 };
 

@@ -216,4 +216,38 @@ HTTPTransactionObserverInterface::TxnEgressSupplyEvent::TxnEgressSupplyEvent(
       maybeBodyBytes(builderFields.maybeBodyBytes) {
 }
 
+HTTPTransactionObserverInterface::TxnTrailersEvent::Builder&&
+HTTPTransactionObserverInterface::TxnTrailersEvent::Builder::setTimestamp(
+    const proxygen::TimePoint& timestampIn) {
+  maybeTimestampRef = timestampIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnTrailersEvent::Builder&&
+HTTPTransactionObserverInterface::TxnTrailersEvent::Builder::setTrailers(
+    const HTTPHeaders& trailersIn) {
+  maybeTrailersRef = trailersIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnTrailersEvent::Builder&&
+HTTPTransactionObserverInterface::TxnTrailersEvent::Builder::setMessageType(
+    MessageType messageTypeIn) {
+  maybeMessageType = messageTypeIn;
+  return std::move(*this);
+}
+
+HTTPTransactionObserverInterface::TxnTrailersEvent
+HTTPTransactionObserverInterface::TxnTrailersEvent::Builder::build() && {
+  return TxnTrailersEvent(*this);
+}
+
+HTTPTransactionObserverInterface::TxnTrailersEvent::TxnTrailersEvent(
+    const TxnTrailersEvent::BuilderFields& builderFields)
+    : timestamp(*CHECK_NOTNULL(builderFields.maybeTimestampRef.get_pointer())),
+      trailers(*CHECK_NOTNULL(builderFields.maybeTrailersRef.get_pointer())),
+      messageType(
+          *CHECK_NOTNULL(builderFields.maybeMessageType.get_pointer())) {
+}
+
 } // namespace proxygen

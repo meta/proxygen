@@ -236,6 +236,148 @@ TEST_F(HTTPTransactionObservabilityTest,
                          false /* applied */);
 }
 
+TEST_F(HTTPTransactionObservabilityTest,
+       OnTrailers_NotifiesOnlyTxnTrailersObserversAndSkipsPlainEOM) {
+  using TxnTrailersEvent = HTTPTransactionObserverInterface::TxnTrailersEvent;
+  auto bytesObserver = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnBytes)
+          .build());
+  auto trailersObserver = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnTrailers)
+          .build());
+  EXPECT_CALL(*bytesObserver, onTrailersEvent(_, _)).Times(0);
+
+  auto req = std::make_unique<HTTPMessage>();
+  req->setMethod(HTTPMethod::POST);
+  req->setURL("/upload");
+  txn_->onIngressHeadersComplete(std::move(req));
+
+  // Downstream ingress trailers are request trailers; pause ingress first to
+  // verify dispatch runs once on receipt and not again when resumed.
+  EXPECT_CALL(transport_, pauseIngress(txn_.get()));
+  txn_->pauseIngress();
+  EXPECT_CALL(*trailersObserver,
+              onTrailersEvent(Eq(txn_->getObserverAccessor()),
+                              Field(&TxnTrailersEvent::messageType,
+                                    TxnTrailersEvent::MessageType::REQUEST)))
+      .WillOnce([](auto*, const TxnTrailersEvent& event) {
+        EXPECT_EQ(event.trailers.getSingleOrEmpty("x-req-trailer"), "req-val");
+      });
+  auto ingressTrailers = std::make_unique<HTTPHeaders>();
+  ingressTrailers->add("x-req-trailer", "req-val");
+  txn_->onIngressTrailers(std::move(ingressTrailers));
+  testing::Mock::VerifyAndClearExpectations(trailersObserver.get());
+  EXPECT_CALL(*trailersObserver, onTrailersEvent(_, _)).Times(0);
+  EXPECT_CALL(transport_, resumeIngress(txn_.get()));
+  txn_->resumeIngress();
+  evb_.loopOnce();
+
+  // Downstream egress trailers are response trailers.
+  HTTPMessage resp;
+  resp.setStatusCode(200);
+  EXPECT_CALL(transport_, sendHeaders(txn_.get(), _, _, false));
+  txn_->sendHeaders(resp);
+
+  HTTPHeaders egressTrailers;
+  egressTrailers.add("x-resp-trailer", "resp-val");
+  txn_->sendTrailers(egressTrailers);
+
+  EXPECT_CALL(*trailersObserver,
+              onTrailersEvent(Eq(txn_->getObserverAccessor()),
+                              Field(&TxnTrailersEvent::messageType,
+                                    TxnTrailersEvent::MessageType::RESPONSE)))
+      .WillOnce([](auto*, const TxnTrailersEvent& event) {
+        EXPECT_EQ(event.trailers.getSingleOrEmpty("x-resp-trailer"),
+                  "resp-val");
+      });
+  EXPECT_CALL(transport_, sendEOM(txn_.get(), NotNull())).WillOnce(Return(12));
+  EXPECT_CALL(transport_, notifyPendingEgress());
+  txn_->sendEOM();
+}
+
+TEST_F(HTTPTransactionObservabilityTest, OnTrailers_EOMWithoutTrailersNoEvent) {
+  auto trailersObserver = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnTrailers)
+          .build());
+  EXPECT_CALL(*trailersObserver, onTrailersEvent(_, _)).Times(0);
+
+  auto req = std::make_unique<HTTPMessage>();
+  req->setMethod(HTTPMethod::GET);
+  req->setURL("/plain");
+  txn_->onIngressHeadersComplete(std::move(req));
+
+  HTTPMessage resp;
+  resp.setStatusCode(200);
+  EXPECT_CALL(transport_, sendHeaders(txn_.get(), _, _, false));
+  txn_->sendHeaders(resp);
+  EXPECT_CALL(transport_, sendEOM(txn_.get(), IsNull())).WillOnce(Return(0));
+  EXPECT_CALL(transport_, notifyPendingEgress());
+  txn_->sendEOM();
+}
+
+TEST_F(HTTPTransactionObservabilityTest,
+       OnTrailers_UpstreamClassifiesRequestAndResponse) {
+  using TxnTrailersEvent = HTTPTransactionObserverInterface::TxnTrailersEvent;
+  {
+    EXPECT_CALL(transport_, detach(txn_.get())).WillOnce([this] {
+      txn_.reset();
+    });
+    EXPECT_CALL(transport_, sendAbort(txn_.get(), _));
+    txn_->sendAbort();
+  }
+  txn_ = std::make_unique<HTTPTransaction>(TransportDirection::UPSTREAM,
+                                           HTTPCodec::StreamID(1),
+                                           0,
+                                           transport_,
+                                           txnEgressQueue_,
+                                           &evb_.timer());
+  auto trailersObserver = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnTrailers)
+          .build());
+
+  // Upstream egress trailers are request trailers.
+  HTTPMessage req;
+  req.setMethod(HTTPMethod::POST);
+  req.setURL("/upload");
+  EXPECT_CALL(transport_, sendHeaders(txn_.get(), _, _, false));
+  txn_->sendHeaders(req);
+
+  HTTPHeaders egressTrailers;
+  egressTrailers.add("x-up-req", "up-req-val");
+  txn_->sendTrailers(egressTrailers);
+
+  EXPECT_CALL(*trailersObserver,
+              onTrailersEvent(Eq(txn_->getObserverAccessor()),
+                              Field(&TxnTrailersEvent::messageType,
+                                    TxnTrailersEvent::MessageType::REQUEST)))
+      .WillOnce([](auto*, const TxnTrailersEvent& event) {
+        EXPECT_EQ(event.trailers.getSingleOrEmpty("x-up-req"), "up-req-val");
+      });
+  EXPECT_CALL(transport_, sendEOM(txn_.get(), NotNull())).WillOnce(Return(10));
+  EXPECT_CALL(transport_, notifyPendingEgress());
+  txn_->sendEOM();
+
+  // Upstream ingress trailers are response trailers.
+  auto resp = std::make_unique<HTTPMessage>();
+  resp->setStatusCode(200);
+  txn_->onIngressHeadersComplete(std::move(resp));
+
+  EXPECT_CALL(*trailersObserver,
+              onTrailersEvent(Eq(txn_->getObserverAccessor()),
+                              Field(&TxnTrailersEvent::messageType,
+                                    TxnTrailersEvent::MessageType::RESPONSE)))
+      .WillOnce([](auto*, const TxnTrailersEvent& event) {
+        EXPECT_EQ(event.trailers.getSingleOrEmpty("x-up-resp"), "up-resp-val");
+      });
+  auto ingressTrailers = std::make_unique<HTTPHeaders>();
+  ingressTrailers->add("x-up-resp", "up-resp-val");
+  txn_->onIngressTrailers(std::move(ingressTrailers));
+}
+
 TEST(HTTPTransactionObserverAccessorTest, DefaultHTTPPriorityIsNone) {
   class TestAccessor : public HTTPTransactionObserverAccessor {
    public:
