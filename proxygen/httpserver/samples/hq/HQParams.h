@@ -16,6 +16,7 @@
 #include <fizz/server/FizzServerContext.h>
 #include <folly/Optional.h>
 #include <folly/SocketAddress.h>
+#include <proxygen/httpserver/samples/hq/HQAlpns.h>
 #include <proxygen/lib/http/HTTPHeaders.h>
 #include <proxygen/lib/http/HTTPMethod.h>
 #include <proxygen/lib/http/session/HQSession.h>
@@ -33,14 +34,6 @@ struct HTTPVersion {
   uint16_t minor{1};
   bool parse(const std::string&);
 };
-
-const std::vector<std::string> kDefaultSupportedAlpns = {"h3",
-                                                         "hq-interop",
-                                                         "h3-fb-05",
-                                                         "h3-alias-01",
-                                                         "h3-alias-02",
-                                                         "h3-29",
-                                                         "hq-29"};
 
 std::ostream& operator<<(std::ostream& o, const HTTPVersion& v);
 
