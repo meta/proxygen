@@ -78,32 +78,4 @@ struct TimedCancellableBaton {
   }
 };
 
-/**
- * A single waiter event woken by ::signal or by cancellation of the awaiting
- * coroutine. It remains signalled until ::reset. Use it for a wake-up that
- * never times out and does not care why it woke; use CancellableBaton when the
- * wait needs a timeout or the returned TimedBaton::Status.
- */
-class CancellableEvent {
- public:
-  folly::coro::Task<void> wait() noexcept {
-    // cancellation may be requested from another thread; baton_.post is
-    // thread-safe
-    const auto& ct = co_await folly::coro::co_current_cancellation_token;
-    folly::CancellationCallback onCancel{ct, [this]() { baton_.post(); }};
-    co_await baton_;
-  }
-
-  void signal() noexcept {
-    baton_.post();
-  }
-
-  void reset() noexcept {
-    baton_.reset();
-  }
-
- private:
-  folly::coro::Baton baton_;
-};
-
 } // namespace proxygen::coro::detail
