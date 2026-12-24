@@ -3206,7 +3206,8 @@ void HQSession::HQStreamTransportBase::onResetStream(HTTP3::ErrorCode errorCode,
     ex.setProxygenError(kErrorEarlyDataFailed);
   }
   ex.setHttp3ErrorCode(errorCode);
-  if (errorCode != HTTP3::ErrorCode::GIVEUP_ZERO_RTT && !detached_) {
+  DCHECK(!detached_);
+  if (errorCode != HTTP3::ErrorCode::GIVEUP_ZERO_RTT) {
     // The peer stopped sending, unless the transport is closing: then it
     // cancels every stream with the connection's error. GIVEUP_ZERO_RTT comes
     // from this endpoint.

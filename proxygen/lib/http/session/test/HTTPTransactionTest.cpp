@@ -16,6 +16,7 @@
 #include <proxygen/lib/http/session/ByteEvents.h>
 #include <proxygen/lib/http/session/HTTP2PriorityQueue.h>
 #include <proxygen/lib/http/session/HTTPTransaction.h>
+#include <proxygen/lib/http/session/test/HTTPSessionMocks.h>
 #include <proxygen/lib/http/session/test/HTTPTransactionMocks.h>
 #include <proxygen/lib/http/session/test/MockHTTPTransactionObserver.h>
 #include <proxygen/lib/http/sink/HTTPTransactionSink.h>
@@ -96,6 +97,7 @@ class HTTPTransactionObservabilityTest : public ::testing::Test {
   folly::EventBase evb_;
   HTTP2PriorityQueue txnEgressQueue_;
   StrictMock<MockHTTPTransactionTransport> transport_;
+  NiceMock<MockHTTPHandler> handler_;
   std::unique_ptr<HTTPTransaction> txn_;
 };
 
@@ -848,36 +850,9 @@ TEST_F(HTTPTransactionObservabilityTest,
   txn_->onError(ex);
 }
 
-namespace {
-class NoopHTTPTransactionHandler : public HTTPTransactionHandler {
- public:
-  void setTransaction(HTTPTransaction*) noexcept override {
-  }
-  void detachTransaction() noexcept override {
-  }
-  void onHeadersComplete(std::unique_ptr<HTTPMessage>) noexcept override {
-  }
-  void onBody(std::unique_ptr<folly::IOBuf>) noexcept override {
-  }
-  void onTrailers(std::unique_ptr<HTTPHeaders>) noexcept override {
-  }
-  void onEOM() noexcept override {
-  }
-  void onUpgrade(UpgradeProtocol) noexcept override {
-  }
-  void onError(const HTTPException&) noexcept override {
-  }
-  void onEgressPaused() noexcept override {
-  }
-  void onEgressResumed() noexcept override {
-  }
-};
-} // namespace
-
 TEST_F(HTTPTransactionObservabilityTest,
        AbortFallbackIgnoresIngressErrorAfterEOMWithoutWindowWait) {
-  NoopHTTPTransactionHandler handler;
-  txn_->setHandler(&handler);
+  txn_->setHandler(&handler_);
   auto observer = addMockTxnObserver(
       MockHTTPTransactionObserver::EventSetBuilder()
           .enable(MockHTTPTransactionObserver::Events::TxnAbort)
@@ -899,6 +874,45 @@ TEST_F(HTTPTransactionObservabilityTest,
 }
 
 TEST_F(HTTPTransactionObservabilityTest,
+       AbortFallbackIgnoresEgressErrorAfterEgressComplete) {
+  txn_->setHandler(&handler_);
+  auto observer = addMockTxnObserver(
+      MockHTTPTransactionObserver::EventSetBuilder()
+          .enable(MockHTTPTransactionObserver::Events::TxnAbort)
+          .build());
+  HTTPMessage resp;
+  resp.setStatusCode(200);
+  EXPECT_CALL(transport_, sendHeaders(txn_.get(), _, _, true));
+  txn_->sendHeadersWithEOM(resp);
+
+  HTTPException egressEof(HTTPException::Direction::EGRESS, "egress eof");
+  egressEof.setProxygenError(kErrorEOF);
+  EXPECT_CALL(*observer, onAbortEvent(_, _)).Times(0);
+  txn_->onError(egressEof);
+
+  // The ignored egress EOF must not trip the one-shot latch for a real abort.
+  HTTPException connReset(HTTPException::Direction::INGRESS_AND_EGRESS,
+                          "connection reset");
+  connReset.setProxygenError(kErrorConnectionReset);
+  EXPECT_CALL(
+      *observer,
+      onAbortEvent(
+          Eq(txn_->getObserverAccessor()),
+          AllOf(
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::initiator,
+                    HTTPTransactionObserverInterface::TxnAbortEvent::Initiator::
+                        CONNECTION),
+              Field(&HTTPTransactionObserverInterface::TxnAbortEvent::
+                        proxygenError,
+                    kErrorConnectionReset))));
+  EXPECT_CALL(transport_, detach(txn_.get())).WillOnce([this] {
+    txn_.reset();
+  });
+  EXPECT_CALL(*observer, destroyed(Eq(txn_->getObserverAccessor()), _));
+  txn_->onError(connReset);
+}
+
+TEST_F(HTTPTransactionObservabilityTest,
        AbortFallbackConvertsIngressErrorAfterEOMWhileExpectingWindowUpdate) {
   // Replace txn_ with a flow-controlled transaction with a 100-byte send
   // window so egress blocks waiting for a window update.
@@ -917,8 +931,7 @@ TEST_F(HTTPTransactionObservabilityTest,
                                            65536 /* receiveInitialWindowSize */,
                                            100 /* sendInitialWindowSize */);
 
-  NoopHTTPTransactionHandler handler;
-  txn_->setHandler(&handler);
+  txn_->setHandler(&handler_);
   auto observer = addMockTxnObserver(
       MockHTTPTransactionObserver::EventSetBuilder()
           .enable(MockHTTPTransactionObserver::Events::TxnAbort)

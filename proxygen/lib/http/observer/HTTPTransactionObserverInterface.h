@@ -209,12 +209,13 @@ class HTTPTransactionObserverInterface {
     // Who ended the transaction.
     enum class Initiator : uint8_t {
       // This endpoint: the handler aborted the transaction, or the session
-      // aborted it after a timeout, a failed write or a protocol error it
-      // detected.
+      // aborted it after a timeout, a local HTTP/3 stream write error, or a
+      // protocol error it detected.
       LOCAL,
       // The peer reset, cancelled or refused the stream.
       PEER,
-      // The connection closed or failed under the transaction.
+      // The connection closed or failed under the transaction from either
+      // side (including transport-level write errors on HTTP/1.x and HTTP/2).
       CONNECTION,
     };
 
@@ -226,8 +227,9 @@ class HTTPTransactionObserverInterface {
     // HTTP/2 RST_STREAM ends both. A local abort with NO_ERROR, which only
     // stops the request after the response's EOM, is not reported.
     const HTTPException::Direction direction;
-    // proxygen's classification of the error; kErrorNone when the handler
-    // aborted the transaction.
+    // proxygen's classification of the error; kErrorNone when no proxygen
+    // classification applies (for example, a handler abort or a codec-only
+    // error).
     const ProxygenError proxygenError;
     // The HTTP/2-style code: the peer's RST_STREAM code, the code this
     // endpoint aborted with, or the code the session mapped a peer's HTTP/3
@@ -259,7 +261,13 @@ class HTTPTransactionObserverInterface {
       explicit Builder() = default;
     };
 
+    // Use builder to construct
     explicit TxnAbortEvent(const BuilderFields& builderFields);
+    ~TxnAbortEvent() = default;
+    TxnAbortEvent(const TxnAbortEvent&) = delete;
+    TxnAbortEvent(TxnAbortEvent&&) = delete;
+    TxnAbortEvent& operator=(const TxnAbortEvent&) = delete;
+    TxnAbortEvent& operator=(TxnAbortEvent&&) = delete;
   };
 
   /**
@@ -297,7 +305,13 @@ class HTTPTransactionObserverInterface {
       explicit Builder() = default;
     };
 
+    // Use builder to construct
     explicit TxnEgressSupplyEvent(const BuilderFields& builderFields);
+    ~TxnEgressSupplyEvent() = default;
+    TxnEgressSupplyEvent(const TxnEgressSupplyEvent&) = delete;
+    TxnEgressSupplyEvent(TxnEgressSupplyEvent&&) = delete;
+    TxnEgressSupplyEvent& operator=(const TxnEgressSupplyEvent&) = delete;
+    TxnEgressSupplyEvent& operator=(TxnEgressSupplyEvent&&) = delete;
   };
 
   /**

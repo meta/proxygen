@@ -843,13 +843,17 @@ void HTTPTransaction::processIngressError(const HTTPException& error) {
   bool notify = (handler_);
   HTTPException::Direction direction = error.getDirection();
 
-  // An ingress error after the whole request arrived ends the transaction
-  // only while egress waits on a window update that cannot come; otherwise
-  // it is ignored below. Errors after egress completed are reported: egress
-  // completes when the EOM is handed to the session, before it is delivered.
+  // An ingress error after EOM ends the transaction only while egress waits on
+  // a window update that cannot come, and an egress-only error after egress
+  // completed is ignored below. INGRESS_AND_EGRESS errors after egress
+  // completed are still reported: egress completes when the EOM is handed to
+  // the session, before it is delivered.
   const bool ingressErrorAfterEOM =
       direction == HTTPException::Direction::INGRESS && isIngressEOMSeen();
-  if ((!ingressErrorAfterEOM || isExpectingWindowUpdate()) &&
+  const bool egressErrorAfterComplete =
+      direction == HTTPException::Direction::EGRESS && wasEgressComplete;
+  if (!egressErrorAfterComplete &&
+      (!ingressErrorAfterEOM || isExpectingWindowUpdate()) &&
       !isPeerStopAfterResponse(error)) {
     emitAbortEvent(getAbortInitiator(error),
                    ingressErrorAfterEOM
