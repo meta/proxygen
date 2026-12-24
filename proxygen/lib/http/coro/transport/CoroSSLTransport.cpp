@@ -133,7 +133,7 @@ std::chrono::milliseconds timeoutFromDeadline(
 }
 
 // This converts "illegal" shutdowns into ZERO_RETURN
-inline bool zero_return(int error, int rc, int errno_copy) {
+inline bool zero_return(int error, unsigned long errError, int errno_copy) {
   if (error == SSL_ERROR_ZERO_RETURN) {
     // Peer has closed the connection for writing by sending the
     // close_notify alert. The underlying transport might not be closed, but
@@ -147,16 +147,23 @@ inline bool zero_return(int error, int rc, int errno_copy) {
     return true;
   }
 #endif
-  // NOTE: OpenSSL has a bug where SSL_ERROR_SYSCALL and errno 0 indicates
-  // an unexpected EOF from the peer. This will be changed in OpenSSL 3.0
-  // and reported as SSL_ERROR_SSL with reason
-  // SSL_R_UNEXPECTED_EOF_WHILE_READING. We should then explicitly check for
-  // that. See https://www.openssl.org/docs/man1.1.1/man3/SSL_get_error.html
-  if (rc == SSL_ERROR_SYSCALL && errno_copy == 0) {
+  // OpenSSL 1.1.1 reports an unexpected EOF as SSL_ERROR_SYSCALL with errno 0;
+  // OpenSSL 3.x reports it as SSL_ERROR_SSL with
+  // SSL_R_UNEXPECTED_EOF_WHILE_READING.
+  if (error == SSL_ERROR_SYSCALL && errno_copy == 0) {
     // ignore anything else in the error queue
     ERR_clear_error();
     return true;
   }
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+  if (error == SSL_ERROR_SSL && ERR_GET_LIB(errError) == ERR_LIB_SSL &&
+      ERR_GET_REASON(errError) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+    ERR_clear_error();
+    return true;
+  }
+#else
+  (void)errError;
+#endif
   return false;
 }
 
@@ -471,7 +478,7 @@ CoroSSLTransport::handleReturnMaybeIO(
       return waitForIO(writesBlocked_, writeDeadline_, deadline);
     }
   } else {
-    if (zero_return(sslError, ret, errnoCopy)) {
+    if (zero_return(sslError, errError, errnoCopy)) {
       return []() -> folly::coro::Task<IOResult> {
         co_return IOResult::EndOfFile;
       }();
