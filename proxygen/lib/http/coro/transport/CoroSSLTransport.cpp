@@ -7,6 +7,7 @@
  */
 
 #include "proxygen/lib/http/coro/transport/CoroSSLTransport.h"
+#include <array>
 #include <folly/logging/xlog.h>
 
 #include <folly/io/Cursor.h>
@@ -497,12 +498,13 @@ bool CoroSSLTransport::willBlock(int ret,
 
   // No support yet for SSL_ERROR_WANT_ASYNC
   unsigned long lastError = *errErrorOut = ERR_get_error();
+  std::array<char, 256> errBuf{};
+  ERR_error_string_n(lastError, errBuf.data(), errBuf.size());
   XLOG(DBG6) << "CoroSSLTransport(" << this << "): SSL error: " << error << ", "
              << "errno: " << errno << ", " << "ret: " << ret << ", "
              << "read: " << BIO_number_read(SSL_get_rbio(ssl_.get())) << ", "
              << "written: " << BIO_number_written(SSL_get_wbio(ssl_.get()))
-             << ", " << "func: " << ERR_func_error_string(lastError) << ", "
-             << "reason: " << ERR_reason_error_string(lastError);
+             << ", " << "err: " << errBuf.data();
   return false;
 }
 
