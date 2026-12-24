@@ -93,6 +93,14 @@ uint32_t QPACKDecoder::decodePrefix(HPACKDecodeBuffer& dbuf) {
       }
       requiredInsertCount -= fullRange;
     }
+    if (requiredInsertCount == 0) {
+      // RFC 9204 4.5.1.1: a Required Insert Count of 0 must be encoded
+      // as 0, so a non-zero wire value must not decode to 0.
+      LOG(ERROR) << "Decode error RIC decoded to 0 from non-zero wireRIC="
+                 << wireRIC;
+      err_ = HPACK::DecodeError::INVALID_INDEX;
+      return 0;
+    }
   }
   VLOG(5) << "Decoded requiredInsertCount=" << requiredInsertCount;
   if (requiredInsertCount > std::numeric_limits<uint32_t>::max()) {
