@@ -725,7 +725,7 @@ folly::coro::Task<CoroSessionHandle> HTTPCoroConnector::happyEyeballsConnect(
                  << sessionTry.exception().what();
       failedConnection.setValue();
     }
-    co_return sessionTry;
+    co_yield folly::coro::co_result(std::move(sessionTry));
   };
 
   // Coroutine that handles the delay, then starts to connect
@@ -762,7 +762,7 @@ folly::coro::Task<CoroSessionHandle> HTTPCoroConnector::happyEyeballsConnect(
                        connParams,
                        sessionParams,
                        failedConnection));
-  co_return res.second;
+  co_yield folly::coro::co_result(std::move(res.second));
 }
 
 folly::coro::Task<CoroSessionHandle> HTTPCoroConnector::proxyConnect(
