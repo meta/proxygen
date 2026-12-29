@@ -9,6 +9,7 @@
 #include "proxygen/lib/http/coro/client/HTTPClientConnectionCache.h"
 #include "proxygen/lib/http/coro/client/CoroDNSResolver.h"
 #include "proxygen/lib/http/coro/client/HTTPClient.h"
+#include <folly/OperationCancelled.h>
 #include <folly/logging/xlog.h>
 
 using ConnectionParams = proxygen::coro::HTTPCoroConnector::ConnectionParams;
@@ -119,10 +120,15 @@ HTTPClientConnectionCache::getSessionWithReservation(
   } else if (serverAddress.has_value()) {
     addressStr = serverAddress.value();
   } else {
-    auto serverAddresses = co_await CoroDNSResolver::resolveHost(
-        &eventBase_, host, connectTimeout, dnsResolver_.get());
+    auto serverAddresses =
+        co_await folly::coro::co_awaitTry(CoroDNSResolver::resolveHost(
+            &eventBase_, host, connectTimeout, dnsResolver_.get()));
+    if (serverAddresses.hasException<folly::OperationCancelled>()) {
+      co_yield folly::coro::co_error(
+          HTTPError(HTTPErrorCode::CORO_CANCELLED, "Cancelled"));
+    }
     // TODO: support happy eyeballs
-    addressStr = serverAddresses.primary.getAddressStr();
+    addressStr = serverAddresses.value().primary.getAddressStr();
   }
 
   if (reqCancelToken.isCancellationRequested()) {
