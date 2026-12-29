@@ -236,6 +236,17 @@ TEST(ByteRangeSpecTest, Invalids) {
       << "Spec cannot contain wildcard in initial range";
   EXPECT_FALSE(parseByteRangeSpec("bytes 0-*/100", dummy, dummy, dummy))
       << "Spec cannot contain wildcard in initial range";
+  EXPECT_FALSE(parseByteRangeSpec("bytes -0-10/100", dummy, dummy, dummy))
+      << "Spec cannot contain a signed first byte";
+  EXPECT_FALSE(parseByteRangeSpec("bytes 0--1/100", dummy, dummy, dummy))
+      << "Spec cannot contain a signed last byte";
+  EXPECT_FALSE(parseByteRangeSpec("bytes 0- 10/100", dummy, dummy, dummy))
+      << "Spec cannot contain whitespace in initial range";
+  EXPECT_FALSE(parseByteRangeSpec("bytes 0-10/ 100", dummy, dummy, dummy))
+      << "Spec cannot contain whitespace before instance length";
+  EXPECT_FALSE(parseByteRangeSpec(
+      "bytes 0-10/99999999999999999999999", dummy, dummy, dummy))
+      << "Spec instance length does not fit in unsigned long";
 
   folly::StringPiece sp("bytes 0-10/100");
   sp.subtract(3);
@@ -253,4 +264,21 @@ TEST(ByteRangeSpecTest, Invalids) {
   sp.subtract(2);
   EXPECT_FALSE(parseByteRangeSpec(sp, dummy, dummy, dummy))
       << "Spec StringPiece ends before first byte in initial byte range";
+}
+
+TEST(ByteRangeSpecTest, UnterminatedStringPiece) {
+  unsigned long firstByte = ULONG_MAX;
+  unsigned long lastByte = ULONG_MAX;
+  unsigned long instanceLength = ULONG_MAX;
+
+  // A StringPiece carries its own end and is not required to be NUL
+  // terminated, so the bytes that follow the spec must not reach the parse.
+  folly::StringPiece sp("bytes 0-10/1000");
+  sp.subtract(1);
+
+  ASSERT_TRUE(parseByteRangeSpec(sp, firstByte, lastByte, instanceLength))
+      << "Spec is complete within the StringPiece";
+  EXPECT_EQ(0, firstByte);
+  EXPECT_EQ(10, lastByte);
+  EXPECT_EQ(100, instanceLength);
 }

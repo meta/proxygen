@@ -8,7 +8,8 @@
 
 #include <proxygen/lib/http/RFC2616.h>
 
-#include <cstdlib>
+#include <charconv>
+#include <climits>
 
 #include <folly/String.h>
 #include <folly/ThreadLocal.h>
@@ -16,21 +17,32 @@
 
 namespace {
 
-/* Wapper around strtoul(3) */
-bool strtoulWrapper(const char*& curs, const char* end, unsigned long& val) {
-  char* endptr = nullptr;
+/*
+ * Parse a run of DIGIT from [curs, end), which is all the byte-range grammar
+ * admits. std::from_chars stops at end, and rejects the sign and the leading
+ * whitespace strtoul(3) would have accepted.
+ */
+bool parseDigits(const char*& curs, const char* end, unsigned long& val) {
+  unsigned long v = 0;
 
-  unsigned long v = strtoul(curs, &endptr, 10);
-  if (endptr == curs) {
+  auto result = std::from_chars(curs, end, v);
+  if (result.ec != std::errc{}) {
     return false;
   }
 
-  if (endptr > end) {
-    return false;
-  }
-
-  curs = endptr;
+  curs = result.ptr;
   val = v;
+
+  return true;
+}
+
+/* Consume one expected delimiter */
+bool consume(const char*& curs, const char* end, char expected) {
+  if (curs == end || *curs != expected) {
+    return false;
+  }
+
+  ++curs;
 
   return true;
 }
@@ -112,38 +124,34 @@ bool parseByteRangeSpec(folly::StringPiece value,
   unsigned long firstByte = ULONG_MAX;
   unsigned long lastByte = ULONG_MAX;
   unsigned long instanceLength = ULONG_MAX;
+  bool wildcardRange = false;
 
-  if (!strtoulWrapper(curs, end, firstByte)) {
-    if (*curs != '*') {
+  if (!parseDigits(curs, end, firstByte)) {
+    if (!consume(curs, end, '*')) {
       return false;
     }
 
+    wildcardRange = true;
     firstByte = 0;
     lastByte = ULONG_MAX;
-    ++curs;
   } else {
-    if (*curs != '-') {
+    if (!consume(curs, end, '-')) {
       return false;
     }
 
-    ++curs;
-
-    if (!strtoulWrapper(curs, end, lastByte)) {
+    if (!parseDigits(curs, end, lastByte)) {
       return false;
     }
   }
 
-  if (*curs != '/') {
+  if (!consume(curs, end, '/')) {
     return false;
   }
 
-  ++curs;
-  if (*curs != '*') {
-    if (!strtoulWrapper(curs, end, instanceLength)) {
+  if (!consume(curs, end, '*')) {
+    if (!parseDigits(curs, end, instanceLength)) {
       return false;
     }
-  } else {
-    ++curs;
   }
 
   if (curs < end && *curs != '\0') {
@@ -154,7 +162,7 @@ bool parseByteRangeSpec(folly::StringPiece value,
     return false;
   }
 
-  if ((lastByte - firstByte + 1) > instanceLength) {
+  if (!wildcardRange && lastByte - firstByte >= instanceLength) {
     return false;
   }
 
