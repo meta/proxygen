@@ -2383,6 +2383,12 @@ http_parser_parse_url_options(const char *buf, size_t buflen, int is_connect,
   enum http_parser_url_fields uf, old_uf;
   int found_at = 0;
 
+  /* field_data off and len are uint16_t, so a longer buf cannot be described:
+   * the stores below would wrap and point at bytes that are not the field. */
+  if (buflen > UINT16_MAX) {
+    return 1;
+  }
+
   u->port = u->field_set = 0;
   s = is_connect ? s_req_server_start : s_req_spaces_before_url;
   uf = old_uf = UF_MAX;
