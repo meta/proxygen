@@ -909,6 +909,18 @@ TEST(QPACKContextTests, RejectsOverflowingRequiredInsertCount) {
       decoder, headerBlock.release(), HPACK::DecodeError::INVALID_INDEX);
 }
 
+TEST(QPACKContextTests, RejectsNonZeroWireRICDecodingToZero) {
+  // RFC 9204 4.5.1.1: Required Insert Count 0 must be encoded as 0.
+  // wireRIC=1 with an empty dynamic table decodes to 0 and must be
+  // rejected, not treated as a valid header block.
+  QPACKDecoder decoder(128);
+  HPACKEncodeBuffer headerBlock(128, false);
+  headerBlock.encodeInteger(1);
+  headerBlock.encodeInteger(0, HPACK::Q_DELTA_BASE);
+  checkQError(
+      decoder, headerBlock.release(), HPACK::DecodeError::INVALID_INDEX);
+}
+
 TEST(QPACKContextTests, EncoderStreamLiteralLargerThanTable) {
   QPACKDecoder decoder(HPACK::kTableSize);
   HPACKEncodeBuffer partial(128, false);
@@ -951,7 +963,7 @@ TEST(QPACKContextTests, DecodeErrors) {
   checkQError(decoder, buf->clone(), HPACK::DecodeError::INVALID_INDEX);
 
   VLOG(10) << "Base delta missing";
-  buf->writableData()[0] = 0x01;
+  buf->writableData()[0] = 0x00;
   checkQError(decoder, buf->clone(), HPACK::DecodeError::BUFFER_UNDERFLOW);
 
   VLOG(10) << "Base delta invalid";
