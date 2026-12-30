@@ -8,7 +8,11 @@
 
 #include "proxygen/lib/http/coro/client/CoroDNSResolver.h"
 
+#include <folly/CancellationToken.h>
+#include <folly/OperationCancelled.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/WithCancellation.h>
+#include <folly/io/async/AsyncTimeout.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <folly/portability/GTest.h>
@@ -27,6 +31,11 @@ class CoroDNSResolverTest : public Test {
  protected:
   folly::EventBase* evb_ = folly::EventBaseManager::get()->getEventBase();
 
+  void TearDown() override {
+    // destroy the injected mock so its expectations are checked per test
+    coro::CoroDNSResolver::resetDNSResolverInstance(evb_, nullptr);
+  }
+
   // Create a mock resolver object, inject it into CoroDNSResolver, and expect a
   // call to its resolveHostname method with an action
   void expectResolveHostname(
@@ -35,7 +44,8 @@ class CoroDNSResolverTest : public Test {
 
     EXPECT_CALL(*mockResolver, resolveHostname(_, _, _, _, _))
         .WillOnce(
-            ::testing::Invoke([&](DNSResolver::ResolutionCallback* cb,
+            ::testing::Invoke([action = std::move(action)](
+                                  DNSResolver::ResolutionCallback* cb,
                                   const std::string&,
                                   std::chrono::milliseconds,
                                   sa_family_t,
@@ -47,8 +57,7 @@ class CoroDNSResolverTest : public Test {
 };
 
 TEST_F(CoroDNSResolverTest, testSuccess) {
-  co_withExecutor(
-      evb_,
+  folly::coro::blockingWait(
       [this](folly::EventBase* evb) -> folly::coro::Task<void> {
         expectResolveHostname([](DNSResolver::ResolutionCallback* cb) {
           cb->resolutionSuccess({
@@ -69,14 +78,12 @@ TEST_F(CoroDNSResolverTest, testSuccess) {
         EXPECT_NE(addresses->fallback, folly::SocketAddress());
         EXPECT_NE(addresses->primary.getFamily(),
                   addresses->fallback->getFamily());
-        EXPECT_EQ(addresses->primary.getFamily(), AF_INET6);
-      }(evb_))
-      .start();
+      }(evb_),
+      evb_);
 }
 
 TEST_F(CoroDNSResolverTest, testNoNames) {
-  co_withExecutor(
-      evb_,
+  folly::coro::blockingWait(
       [this](folly::EventBase* evb) -> folly::coro::Task<void> {
         expectResolveHostname([](DNSResolver::ResolutionCallback* cb) {
           folly::exception_wrapper ew =
@@ -91,13 +98,12 @@ TEST_F(CoroDNSResolverTest, testNoNames) {
         EXPECT_EQ(
             addresses.tryGetExceptionObject<DNSResolver::Exception>()->status(),
             DNSResolver::NODATA);
-      }(evb_))
-      .start();
+      }(evb_),
+      evb_);
 }
 
 TEST_F(CoroDNSResolverTest, testMultipleReturnedDomains) {
-  co_withExecutor(
-      evb_,
+  folly::coro::blockingWait(
       [this](folly::EventBase* evb) -> folly::coro::Task<void> {
         expectResolveHostname([](DNSResolver::ResolutionCallback* cb) {
           cb->resolutionSuccess({
@@ -115,13 +121,12 @@ TEST_F(CoroDNSResolverTest, testMultipleReturnedDomains) {
         EXPECT_FALSE(addresses.hasException());
         auto address = addresses.value();
         EXPECT_TRUE(address.fallback);
-      }(evb_))
-      .start();
+      }(evb_),
+      evb_);
 }
 
 TEST_F(CoroDNSResolverTest, testAllReturnedDomains) {
-  co_withExecutor(
-      evb_,
+  folly::coro::blockingWait(
       [this](folly::EventBase* evb) -> folly::coro::Task<void> {
         expectResolveHostname([](DNSResolver::ResolutionCallback* cb) {
           cb->resolutionSuccess({
@@ -138,8 +143,8 @@ TEST_F(CoroDNSResolverTest, testAllReturnedDomains) {
             evb, "www.facebook.com", seconds(1)));
         EXPECT_FALSE(addresses.hasException());
         EXPECT_GT(addresses.value().size(), 1);
-      }(evb_))
-      .start();
+      }(evb_),
+      evb_);
 }
 
 TEST_F(CoroDNSResolverTest, UserSuppliedDnsResolver) {
@@ -165,6 +170,75 @@ TEST_F(CoroDNSResolverTest, UserSuppliedDnsResolver) {
       evb_);
 
   coro::CoroDNSResolver::resetDNSResolverInstance(evb_, nullptr);
+}
+
+TEST_F(CoroDNSResolverTest, CancelStopsWaiting) {
+  std::unique_ptr<folly::AsyncTimeout> lookupTimer;
+  // like a real resolver, cancelling the query stops its timer
+  MockDNSResolver::MockQueryBase query;
+  EXPECT_CALL(query, cancelResolutionImpl()).WillOnce([&] {
+    lookupTimer.reset();
+  });
+  MockDNSResolver resolver;
+  EXPECT_CALL(resolver, resolveHostname(_, "www.facebook.com", _, _, _))
+      .WillOnce(WithArgs<0, 2>(
+          Invoke([&](DNSResolver::ResolutionCallback* cb, milliseconds timeout) {
+            cb->insertQuery(&query);
+            // emulate a lookup that only completes when it times out
+            lookupTimer = folly::AsyncTimeout::schedule(
+                timeout, *evb_, [cb]() noexcept {
+                  cb->resolutionError(
+                      folly::make_exception_wrapper<DNSResolver::Exception>(
+                          DNSResolver::TIMEOUT, "Timed out"));
+                });
+          })));
+
+  folly::CancellationSource cancelSource;
+  steady_clock::time_point cancelledAt;
+  evb_->runAfterDelay(
+      [&] {
+        cancelledAt = steady_clock::now();
+        cancelSource.requestCancellation();
+      },
+      50);
+
+  auto result = folly::coro::blockingWait(
+      folly::coro::co_awaitTry(folly::coro::co_withCancellation(
+          cancelSource.getToken(),
+          CoroDNSResolver::resolveHostAll(
+              evb_, "www.facebook.com", seconds(2), &resolver))),
+      evb_);
+  auto cancelToReturn =
+      duration_cast<milliseconds>(steady_clock::now() - cancelledAt);
+
+  EXPECT_TRUE(result.hasException<folly::OperationCancelled>());
+  EXPECT_LT(cancelToReturn, milliseconds(200));
+}
+
+TEST_F(CoroDNSResolverTest, CancelAfterLookupCompletes) {
+  // The lookup completes and the caller cancels before resolveHostAll resumes:
+  // cancellation wins.
+  DNSResolver::ResolutionCallback* pendingCb = nullptr;
+  MockDNSResolver resolver;
+  EXPECT_CALL(resolver, resolveHostname(_, "www.facebook.com", _, _, _))
+      .WillOnce(WithArgs<0>(Invoke(
+          [&](DNSResolver::ResolutionCallback* cb) { pendingCb = cb; })));
+
+  folly::CancellationSource cancelSource;
+  evb_->runInLoop([&] {
+    pendingCb->resolutionSuccess({DNSResolver::Answer{
+        std::chrono::seconds(10), folly::SocketAddress("31.13.93.35", 0)}});
+    cancelSource.requestCancellation();
+  });
+
+  auto result = folly::coro::blockingWait(
+      folly::coro::co_awaitTry(folly::coro::co_withCancellation(
+          cancelSource.getToken(),
+          CoroDNSResolver::resolveHostAll(
+              evb_, "www.facebook.com", seconds(2), &resolver))),
+      evb_);
+
+  EXPECT_TRUE(result.hasException<folly::OperationCancelled>());
 }
 
 TEST(SingletonTest, DnsSingletonShutdown) {

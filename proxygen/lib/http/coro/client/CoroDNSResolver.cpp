@@ -12,7 +12,9 @@
 #include "proxygen/lib/dns/DNSResolver.h"
 #include "proxygen/lib/dns/Rfc6724.h"
 #include "proxygen/lib/http/coro/client/CoroDNSResolver.h"
+#include <folly/CancellationToken.h>
 #include <folly/coro/Baton.h>
+#include <folly/coro/CurrentExecutor.h>
 #include <folly/io/async/EventBaseLocal.h>
 
 using folly::coro::co_error;
@@ -123,7 +125,20 @@ CoroDNSResolver::resolveHostAll(folly::EventBase* evb,
     baton.post();
   }
 
-  co_await baton;
+  {
+    // cancellation may be requested from another thread; baton.post is
+    // thread-safe
+    const auto& ct = co_await folly::coro::co_current_cancellation_token;
+    folly::CancellationCallback onCancel{ct, [&baton]() noexcept {
+                                           baton.post();
+                                         }};
+    co_await baton;
+    if (ct.isCancellationRequested()) {
+      // back on the EventBase thread; no-op if the lookup already completed
+      cb.cancelResolution();
+      co_yield folly::coro::co_stopped_may_throw;
+    }
+  }
 
   if (cb.exception) {
     co_yield co_error(cb.exception);
