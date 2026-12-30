@@ -30,9 +30,11 @@ dependencies.
 ##### Easy Install
 
 Just run `./build.sh` from the `proxygen/` directory to get and build all
-the dependencies and `proxygen`. You can run the tests manually with `cd _build/ && make test`.
-Then run `./install.sh` to install it. You can remove the temporary build directory (`_build`) and `./build.sh && ./install.sh`
-to rebase the dependencies, and then rebuild and reinstall `proxygen`.
+the dependencies and `proxygen`. You can run the tests manually with
+`cd _build/ && make test`. Then return to the `proxygen/` directory with
+`cd ..` and run `./install.sh` to install it. You can remove the temporary
+build directory (`_build`) and `./build.sh && ./install.sh` to rebase the
+dependencies, and then rebuild and reinstall `proxygen`.
 
 ##### Package Managers
 
@@ -49,7 +51,7 @@ The proxygen port in vcpkg is kept up to date by Microsoft team members and comm
 ##### Other Platforms
 
 If you are running on another platform, you may need to install several
-packages first. Proxygen and `folly` are all Autotools based projects.
+packages first. Proxygen and `folly` are both CMake-based projects.
 
 ### Introduction
 
@@ -110,10 +112,12 @@ protected member `ResponseHandler* downstream_` to send the response.
 ### Using it
 
 Proxygen is a library. After installing it, you can build your C++
-server. Try `cd` ing to the directory containing the echo server at
-`proxygen/httpserver/samples/echo/`.
+server. See the echo server source in `proxygen/httpserver/samples/echo/`
+for an example.
 
-After building proxygen you can start the echo server with `_build/proxygen/httpserver/proxygen_echo`
+After building proxygen, start the echo server from the `proxygen/`
+directory (where you ran `./build.sh`) with
+`_build/proxygen/httpserver/proxygen_echo`
 and verify it works using curl in a different terminal:
 ```shell
 $ curl -v http://localhost:11000/
@@ -134,7 +138,6 @@ $ curl -v http://localhost:11000/
 ```
 
 You can find other samples:
-  * a simple server that supports HTTP/2 server push (`_build/proxygen/httpserver/proxygen_push`),
   * a simple server for static files (`_build/proxygen/httpserver/proxygen_static`)
   * a simple fwdproxy (`_build/proxygen/httpserver/proxygen_proxy`)
   * a curl-like client (`_build/proxygen/httpclient/samples/curl/proxygen_curl`)
