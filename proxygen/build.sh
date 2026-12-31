@@ -56,7 +56,8 @@ function install_dependencies_linux_default() {
     zlib1g-dev \
     binutils-dev \
     libsodium-dev \
-    libdouble-conversion-dev
+    libdouble-conversion-dev \
+    libc-ares-dev
 }
 
 function install_dependencies_linux_fedora() {
